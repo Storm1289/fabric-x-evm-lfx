@@ -146,6 +146,9 @@ type trackedTx struct {
 	node    *dependencygraph.TransactionNode
 	readyAt time.Time // STEP 9: when the dep manager released it as clash-free
 
+	// next is the rest of this transaction's forest, started once it is handed back.
+	next dependencygraph.TxNodeBatch
+
 	// end is the endorsement submitToManager made, kept while endorsed so that
 	// processTx need not execute the transaction again; see ReusableEndorsement.
 	// readSeq is the commitSeq it was executed at.
@@ -244,7 +247,7 @@ func (t *trackedTx) staleConflict(blockTxID string) bool {
 // Persistence: in-memory only, like the queues it replaces.
 type DepGraphQueue struct {
 	incoming  chan *dependencygraph.TransactionBatch
-	outgoing  chan dependencygraph.TxNodeBatch
+	outgoing  chan []dependencygraph.TxNodeBatch
 	validated chan dependencygraph.TxNodeBatch
 	admitted  chan admittedTx
 	endorsed  chan endorsedTx
@@ -326,7 +329,7 @@ func NewDepGraphQueue(cfg *config.DepGraphQueue) *DepGraphQueue {
 
 	q := &DepGraphQueue{
 		incoming:       make(chan *dependencygraph.TransactionBatch, chanSize),
-		outgoing:       make(chan dependencygraph.TxNodeBatch, chanSize),
+		outgoing:       make(chan []dependencygraph.TxNodeBatch, chanSize),
 		validated:      make(chan dependencygraph.TxNodeBatch, chanSize),
 		admitted:       make(chan admittedTx, chanSize),
 		endorsed:       make(chan endorsedTx, chanSize),
@@ -345,9 +348,9 @@ func NewDepGraphQueue(cfg *config.DepGraphQueue) *DepGraphQueue {
 	// the provider, so a nil one panics on construction.
 	q.metrics = monitoring.NewProvider()
 
-	mgr := dependencygraph.NewManager(&dependencygraph.Parameters{
+	mgr := dependencygraph.NewForestManager(&dependencygraph.ForestParameters{
 		IncomingTxs:               q.incoming,
-		OutgoingDepFreeTxsNode:    q.outgoing,
+		OutgoingDepFreeForests:    q.outgoing,
 		IncomingValidatedTxsNode:  q.validated,
 		NumOfLocalDepConstructors: 1,
 		WaitingTxsLimit:           waitingTxsLimit,
@@ -584,78 +587,97 @@ func (q *DepGraphQueue) drainReleased() {
 		select {
 		case <-q.ctx.Done():
 			return
-		case nodes, ok := <-q.outgoing:
+		case forests, ok := <-q.outgoing:
 			// STEP 9: tx released by the dep manager as clash-free – report the
 			// remaining depth of the outgoing channel.
 			if !ok {
 				return
 			}
 			metrics.Default().SetQueue(metrics.QueueDepgraphOutgoing, len(q.outgoing))
-			depGraphLogger.Debugf("DepGraphQueue.drainReleased() received %d clash-free nodes from dependency manager", len(nodes))
-			q.markReady(nodes)
+			depGraphLogger.Debugf("DepGraphQueue.drainReleased() received %d forests from dependency manager", len(forests))
+			q.markReady(forests)
 		}
 	}
 }
 
-func (q *DepGraphQueue) markReady(nodes dependencygraph.TxNodeBatch) {
-	var orphans dependencygraph.TxNodeBatch
-	var unexpected []string
-
+// markReady starts each released forest. Its members conflict, so they run one at
+// a time, in the order given: the next starts once the previous is handed back.
+func (q *DepGraphQueue) markReady(forests []dependencygraph.TxNodeBatch) {
 	q.mu.Lock()
-	readyAt := time.Now()
-	for _, node := range nodes {
-		id := node.VerifierTx.GetRef().GetTxId()
-		hash, ok := hashFromTxRefID(id)
-		if !ok {
-			// Only this queue sets TxId, so the manager and the queue disagree about the reference.
-			msg := fmt.Sprintf("DepGraphQueue.markReady() unrecognised tx ref %q received from dependency manager", id)
-			depGraphLogger.Error(msg)
-			unexpected = append(unexpected, msg)
-			orphans = append(orphans, node)
-			continue
-		}
-		t, tracked := q.tracked[hash]
-		if !tracked {
-			depGraphLogger.Warnf("DepGraphQueue.markReady() tx %s node received from dependency manager but not tracked", hash.Hex())
-			orphans = append(orphans, node)
-			continue
-		}
-		// retry is the other way onto the ready list, and it clears the finished
-		// attempt's identity itself, so anything started here is starting for the first
-		// time -- fresh from Enqueue -- and carries no attempt state. Finding some
-		// means the manager has released one entry twice.
-		//
-		// Starting it anyway is the one thing that must not happen: attempt state says
-		// this transaction has been on the ready list before and is most likely in
-		// flight now, so a second copy is exactly the duplicate attribution exists to
-		// prevent. The node goes back instead, the way an untracked one does, which is
-		// what frees the dependents. The entry is left without a node, so a later
-		// conflict for it reaches the MVCC-UNSTARTED case in untrackOrRetry and
-		// schedules nothing, and a later commit untracks it with nothing left to hand
-		// back. Its attempt state is left alone rather than cleared: nothing reads it
-		// again, and it is the only evidence of what happened.
-		if t.attemptID != "" || t.dequeued {
-			msg := fmt.Sprintf(
-				"DepGraphQueue.markReady() tx %s is being started with attempt state already on it "+
-					"(attemptID=%q dequeued=%v), so it has been on the ready list before; its node is "+
-					"being handed back rather than started a second time",
-				hash.Hex(), t.attemptID, t.dequeued)
-			depGraphLogger.Error(msg)
-			unexpected = append(unexpected, msg)
-			orphans = append(orphans, node)
-			continue
-		}
-		t.node = node
-		t.readyAt = readyAt // STEP 9: stamp when the dep manager released this tx
-		q.ready = append(q.ready, t.tx)
-		depGraphLogger.Debugf("DepGraphQueue.markReady() tx %s marked ready", hash.Hex())
-	}
-	q.cond.Broadcast()
+	orphans, unexpected := q.startForests(forests)
 	q.mu.Unlock()
 
-	// Nothing will run these, so hand them back now or their dependents wait forever.
 	q.release(orphans)
-	for _, msg := range unexpected {
+	debugPanicAll(unexpected)
+}
+
+// startForests makes the first runnable member of each forest ready and keeps the
+// rest on it. Members it cannot run are returned to hand back, or their dependents
+// wait forever. Caller must hold q.mu.
+func (q *DepGraphQueue) startForests(forests []dependencygraph.TxNodeBatch) (orphans dependencygraph.TxNodeBatch, unexpected []string) {
+	readyAt := time.Now()
+	started := false
+	for _, forest := range forests {
+		for i, node := range forest {
+			id := node.VerifierTx.GetRef().GetTxId()
+			hash, ok := hashFromTxRefID(id)
+			if !ok {
+				// Only this queue sets TxId, so the manager and the queue disagree about the reference.
+				msg := fmt.Sprintf("DepGraphQueue.startForests() unrecognised tx ref %q received from dependency manager", id)
+				depGraphLogger.Error(msg)
+				unexpected = append(unexpected, msg)
+				orphans = append(orphans, node)
+				continue
+			}
+			t, tracked := q.tracked[hash]
+			if !tracked {
+				depGraphLogger.Warnf("DepGraphQueue.startForests() tx %s node received from dependency manager but not tracked", hash.Hex())
+				orphans = append(orphans, node)
+				continue
+			}
+			// startForests and retry are the only two ways onto the ready list, and retry
+			// clears the finished attempt's identity itself, so anything started here is
+			// starting for the first time -- fresh from Enqueue, or a forest member parked
+			// behind a sibling -- and carries no attempt state. Finding some means the
+			// manager has released one entry twice, or a retried transaction re-entered it.
+			//
+			// Starting it anyway is the one thing that must not happen: attempt state says
+			// this transaction has been on the ready list before and is most likely in
+			// flight now, so a second copy is exactly the duplicate attribution exists to
+			// prevent. The node goes back instead, the way an untracked one does, which is
+			// what frees the dependents. The entry is left without a node, so a later
+			// conflict for it reaches the MVCC-UNSTARTED case in untrackOrRetry and
+			// schedules nothing, and a later commit untracks it with nothing left to hand
+			// back. Its attempt state is left alone rather than cleared: nothing reads it
+			// again, and it is the only evidence of what happened.
+			if t.attemptID != "" || t.dequeued {
+				msg := fmt.Sprintf(
+					"DepGraphQueue.startForests() tx %s is being started with attempt state already "+
+						"on it (attemptID=%q dequeued=%v), so it has been on the ready list before; its "+
+						"node is being handed back rather than started a second time",
+					hash.Hex(), t.attemptID, t.dequeued)
+				depGraphLogger.Error(msg)
+				unexpected = append(unexpected, msg)
+				orphans = append(orphans, node)
+				continue
+			}
+			// STEP 9: stamp when the dep manager released this tx.
+			t.node, t.readyAt, t.next = node, readyAt, forest[i+1:]
+			q.ready = append(q.ready, t.tx)
+			started = true
+			depGraphLogger.Debugf("DepGraphQueue.startForests() tx %s marked ready", hash.Hex())
+			break
+		}
+	}
+	if started {
+		q.cond.Broadcast()
+	}
+	return orphans, unexpected
+}
+
+// debugPanicAll reports each unexpected state, after the caller has released its lock.
+func debugPanicAll(msgs []string) {
+	for _, msg := range msgs {
 		fc.DebugPanic(msg)
 	}
 }
@@ -761,14 +783,17 @@ func (q *DepGraphQueue) InFlight() int {
 func (q *DepGraphQueue) Complete(hash common.Hash) {
 	depGraphLogger.Debugf("DepGraphQueue.Complete() called with tx %s", hash.Hex())
 	q.mu.Lock()
-	nodes := q.untrack(hash)
+	nodes, unexpected := q.settle([]common.Hash{hash})
 	q.mu.Unlock()
 	q.release(nodes)
+	debugPanicAll(unexpected)
 }
 
-// untrack forgets one transaction and returns the node it still owes the
-// manager, which is what releases whatever queued behind it. Clearing the node
-// is what makes a second call a no-op.
+// untrack forgets one transaction, returning the node it still owes the manager
+// and the rest of the forest it was holding. The node is what releases whatever
+// queued behind it; the remainder is the members parked on this transaction
+// because they clash with it, which only settle may start. Clearing both is what
+// makes a second call a no-op.
 //
 // An untracked hash is normal on both paths, so do not make this an error or a
 // debug-panic. Complete is documented to accept one, and reaches it when a
@@ -780,19 +805,51 @@ func (q *DepGraphQueue) Complete(hash common.Hash) {
 // alone makes this branch routine in the gateway/app tests.
 //
 // Caller must hold q.mu.
-func (q *DepGraphQueue) untrack(hash common.Hash) dependencygraph.TxNodeBatch {
+func (q *DepGraphQueue) untrack(hash common.Hash) (dependencygraph.TxNodeBatch, dependencygraph.TxNodeBatch) {
 	t, ok := q.tracked[hash]
 	if !ok {
 		depGraphLogger.Debugf("DepGraphQueue.untrack() tx %s is not tracked", hash.Hex())
-		return nil
+		return nil, nil
 	}
 	delete(q.tracked, hash)
+	next := t.next
+	t.next = nil
 	if t.node == nil {
-		return nil
+		return nil, next
 	}
 	node := t.node
 	t.node = nil
-	return dependencygraph.TxNodeBatch{node}
+	return dependencygraph.TxNodeBatch{node}, next
+}
+
+// settle finishes a set of transactions: each is untracked, the node it owed is
+// collected to hand back, and the next member of its forest is started.
+//
+// The next members start only after every hash is untracked, which is what makes
+// a forest whose members commit in the same block behave: a member parked behind
+// one of them is handed back rather than started, because by then its own
+// transaction is gone from q.tracked and startForests finds nothing to run it
+// on. Settling one hash at a time would start it instead, and the manager would
+// be waiting on a node that is already on its way back.
+//
+// Members that cannot be started come back as orphans, folded into the nodes to
+// release: nothing will run them, so holding them would strand their dependents
+// for good. The unexpected states they report are the caller's to debug-panic on
+// once it is off the lock.
+//
+// Caller must hold q.mu.
+func (q *DepGraphQueue) settle(hashes []common.Hash) (dependencygraph.TxNodeBatch, []string) {
+	var nodes dependencygraph.TxNodeBatch
+	var rest []dependencygraph.TxNodeBatch
+	for _, hash := range hashes {
+		node, next := q.untrack(hash)
+		nodes = append(nodes, node...)
+		if len(next) > 0 {
+			rest = append(rest, next)
+		}
+	}
+	orphans, unexpected := q.startForests(rest)
+	return append(nodes, orphans...), unexpected
 }
 
 // Handle tells the manager which transactions committed. Rejected ones go back
@@ -906,7 +963,6 @@ type txOutcome struct {
 func (q *DepGraphQueue) untrackOrRetry(
 	committed []domain.Transaction, outcomes []txOutcome, blockNum uint64,
 ) []error {
-	var nodes dependencygraph.TxNodeBatch
 	var errs []error
 
 	q.mu.Lock()
@@ -914,6 +970,10 @@ func (q *DepGraphQueue) untrackOrRetry(
 	// At most one outcome per transaction from here on, which every arm of the
 	// switch below depends on; see resolveOutcomes.
 	outcomes = q.resolveOutcomes(outcomes, blockNum)
+	// Collected rather than settled one at a time, because a forest whose
+	// members commit in the same block depends on the whole pass finishing
+	// first (see settle).
+	finished := make([]common.Hash, 0, len(outcomes))
 	for _, o := range outcomes {
 		// Each case answers one question: is this transaction still ours after
 		// this block? A transaction awaiting another attempt is, and keeps its
@@ -942,7 +1002,7 @@ func (q *DepGraphQueue) untrackOrRetry(
 			// here too -- so there is nothing for Handle to panic on.
 			q.reportUntrackedConflict(o, blockNum)
 		case q.tracked[o.hash].node == nil:
-			// Conflicted and tracked, but holding no node. Only markReady hands a node
+			// Conflicted and tracked, but holding no node. Only startForests hands a node
 			// out, so this queue has not started this transaction -- and yet an attempt
 			// for it has already reached a block, which is why nothing is scheduled here.
 			//
@@ -984,13 +1044,15 @@ func (q *DepGraphQueue) untrackOrRetry(
 			errs = append(errs, err)
 		}
 		if !pending {
-			nodes = append(nodes, q.untrack(o.hash)...)
+			finished = append(finished, o.hash)
 		}
 	}
+	nodes, unexpected := q.settle(finished)
 	q.mu.Unlock()
 
 	depGraphLogger.Debugf("DepGraphQueue.untrackOrRetry() releasing %d nodes (block txs=%d)", len(nodes), len(outcomes))
 	q.release(nodes)
+	debugPanicAll(unexpected)
 	return errs
 }
 
@@ -1092,8 +1154,10 @@ func (q *DepGraphQueue) foreignConflict(o txOutcome) bool {
 // q.mu.
 //
 // The transaction goes straight back onto the ready list and keeps the
-// dependency-graph node it already has. Both choices are deliberate, because
-// both of the obvious alternatives are wrong.
+// dependency-graph node it already has, along with any forest members parked on
+// it: those clash with this transaction, so they must keep waiting until it
+// reaches a final outcome, the same reason its dependents do. Both choices are
+// deliberate, because both of the obvious alternatives are wrong.
 //
 // The node stays because it is what holds this transaction's dependents back.
 // Handing it to the manager, as untrack does at a final outcome, would release
@@ -1129,7 +1193,7 @@ func (q *DepGraphQueue) foreignConflict(o txOutcome) bool {
 // false return means "budget exhausted" and the caller turns that into giveUp,
 // which drops the transaction and debug-panics.
 //
-// retry does not untrack, which keeps untrackOrRetry the only caller of untrack.
+// retry does not untrack, which keeps settle the only caller of untrack.
 func (q *DepGraphQueue) retry(hash common.Hash) bool {
 	t := q.tracked[hash]
 	if t.retries >= q.maxMVCCRetries {
