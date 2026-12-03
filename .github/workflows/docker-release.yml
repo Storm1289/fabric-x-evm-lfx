@@ -59,13 +59,12 @@ jobs:
         run: make build-release
 
       - name: Set image prefix and metadata
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           echo "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
           echo "REVISION=$(git rev-parse HEAD)" >> $GITHUB_ENV
           # Registry namespaces must stay lowercase; registries reject uppercase image references.
-          echo "IMAGE_PREFIX=${DOCKERHUB_USERNAME,,}" >> $GITHUB_ENV
+          # Docker Hub organisation; not the login name, which is the token owner's account.
+          echo "IMAGE_PREFIX=lfdtchaguar" >> $GITHUB_ENV
           echo "GHCR_PREFIX=${GITHUB_REPOSITORY_OWNER,,}" >> $GITHUB_ENV
 
       - name: Build and push multi-platform Docker image
