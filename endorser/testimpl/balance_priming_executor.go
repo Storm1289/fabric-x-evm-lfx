@@ -8,6 +8,7 @@ package testimpl
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -114,9 +115,24 @@ func (e *BalancePrimingExecutor) Execute(tx *types.Transaction) (endorsement.Exe
 	}
 
 	// Execute the transaction using the base Executor
-	_, usedGas, err := e.Executor.Send(tx)
+	ret, usedGas, err := e.Executor.Send(tx)
+	md := &endorsementpb.ExecutionMetadata{
+		Status:    endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS,
+		GasUsed:   usedGas,
+		Timestamp: e.Executor.BlockCtx.Time,
+	}
+	message := ""
 	if err != nil {
-		return endorsement.ExecutionResult{}, err
+		// A revert or exec failure is a committed outcome, as in execution.Endorse; anything else is a rejection.
+		_, isExecFailure := errors.AsType[*execution.ExecFailure](err)
+		switch {
+		case errors.Is(err, vm.ErrExecutionReverted):
+			md.Status, md.Reason, message = endorsementpb.ExecutionStatus_EXECUTION_STATUS_REVERTED, ret, err.Error()
+		case isExecFailure:
+			md.Status, message = endorsementpb.ExecutionStatus_EXECUTION_STATUS_EXEC_FAILED, err.Error()
+		default:
+			return endorsement.ExecutionResult{}, err
+		}
 	}
 
 	r := e.state.Result()
@@ -130,9 +146,5 @@ func (e *BalancePrimingExecutor) Execute(tx *types.Transaction) (endorsement.Exe
 	}
 	r.Reads = filteredReads
 
-	return execution.NewResult(r, e.state.Logs(), &endorsementpb.ExecutionMetadata{
-		Status:    endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS,
-		GasUsed:   usedGas,
-		Timestamp: e.Executor.BlockCtx.Time,
-	}, "")
+	return execution.NewResult(r, e.state.Logs(), md, message)
 }
