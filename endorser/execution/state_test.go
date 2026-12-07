@@ -245,7 +245,7 @@ func TestSnapshotRevertRWS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Test 1: Operations WITH revert - only pre-snapshot ops should appear in RWS
+	// Test 1: Operations WITH revert - reads all stay, only pre-snapshot writes appear in RWS
 	t.Run("WithRevert", func(t *testing.T) {
 		db := snapshotDB(t, originalState, 1)
 
@@ -260,7 +260,7 @@ func TestSnapshotRevertRWS(t *testing.T) {
 		snapID := db.Snapshot()
 
 		// Post-snapshot operations (these will be reverted)
-		val2 := db.GetState(addr2, slot2) // Read 2 (will be reverted)
+		val2 := db.GetState(addr2, slot2) // Read 2 (kept: a revert does not undo what was read)
 		if val2 != common.HexToHash("0xBBBB") {
 			t.Fatalf("expected 0xBBBB, got %v", val2)
 		}
@@ -270,17 +270,14 @@ func TestSnapshotRevertRWS(t *testing.T) {
 		// Revert to snapshot
 		db.RevertToSnapshot(snapID)
 
-		// Get RWS - should only contain pre-snapshot operations
+		// Get RWS - both reads, and only the pre-snapshot write
 		rws := db.Result()
 
-		// Check reads: should only have addr1:slot1, NOT addr2:slot2
-		if len(rws.Reads) != 1 {
-			t.Fatalf("expected 1 read, got %d: %v", len(rws.Reads), rws.Reads)
+		// Check reads: addr1:slot1 AND addr2:slot2, the reverted frame's read included
+		if len(rws.Reads) != 2 {
+			t.Fatalf("expected 2 reads, got %d: %v", len(rws.Reads), rws.Reads)
 		}
 		expectedReadKey := fxcommon.StorageKey(addr1, slot1)
-		if rws.Reads[0].Key != expectedReadKey {
-			t.Errorf("expected read key %s, got %s", expectedReadKey, rws.Reads[0].Key)
-		}
 
 		// Check writes: should only have addr1:slot1=0xCCCC, NOT addr2:slot2
 		if len(rws.Writes) != 1 {

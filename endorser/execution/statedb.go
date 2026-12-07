@@ -13,14 +13,14 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 // and uses a single journal for all operations.
 //
 // Key design principles:
-// 1. Single journal tracks ALL operations (reads, writes, logs, refunds, selfDestruct)
-// 2. Journal is replayed in Result() to build the final read-write set
+// 1. Single journal tracks all reversible operations (writes, logs, refunds, selfDestruct)
+// 2. Journal is replayed in Result() to build the final write set
 // 3. Only reads from the underlying ReadStore create MVCC read dependencies
 // 4. Blind writes (writes without prior reads) are supported
 // 5. Snapshot/revert truncates the journal - simple and efficient
+// 6. Reads are kept outside the journal, so a revert never drops them
 //
 // The journal contains different entry types:
-// - readEntry: Records a read from the ReadStore (creates MVCC dependency)
 // - writeEntry: Records a write operation
 // - refundEntry: Records gas refund changes
 // - selfDestructEntry: Records SELFDESTRUCT operations
@@ -156,12 +156,6 @@ func (al *accessList) deleteSlot(addr common.Address, slot common.Hash) {
 
 // Journal entry types for different operations:
 
-// readEntry records a read from the ReadStore.
-// This creates an MVCC read dependency.
-type readEntry struct {
-	read blocks.KVRead
-}
-
 // writeEntry records a write operation. prev is the journal index of the
 // previous write to the same key, or -1, so that a revert can restore writeIdx
 // from the entries it undoes alone.
@@ -220,7 +214,10 @@ type StateDB struct {
 	accessList       *accessList                                    // EIP-2929/2930 access list (not persisted, reset per transaction)
 	transientStorage map[common.Address]map[common.Hash]common.Hash // EIP-1153 transient storage (not persisted, reset per transaction)
 
-	// Snapshot/revert support: single journal tracks ALL operations
+	// reads holds the first read of each key from the ReadStore; RevertToSnapshot never touches it.
+	reads map[string]blocks.KVRead
+
+	// Snapshot/revert support: single journal tracks all reversible operations
 	journal        []any
 	validRevisions []revision
 	nextRevisionId int
@@ -241,6 +238,7 @@ func NewStateDB(ctx context.Context, store ReadStore, namespace string, monotoni
 		transientStorage:  make(map[common.Address]map[common.Hash]common.Hash),
 		journal:           make([]any, 0),
 		writeIdx:          make(map[string]int),
+		reads:             make(map[string]blocks.KVRead),
 		validRevisions:    make([]revision, 0),
 		nextRevisionId:    0,
 	}, nil
@@ -284,7 +282,7 @@ func reportTombstoneOnMonotonicRead(namespace, key string) {
 	})
 }
 
-// getStateFromStore reads from the underlying ReadStore and journals the read.
+// getStateFromStore reads from the underlying ReadStore and records the read.
 // This creates an MVCC read dependency.
 func (s *StateDB) getStateFromStore(key string) ([]byte, error) {
 	record, err := s.store.Get(s.namespace, key)
@@ -325,8 +323,10 @@ func (s *StateDB) getStateFromStore(key string) ([]byte, error) {
 		}
 	}
 
-	// Journal the read - this creates an MVCC dependency
-	s.journal = append(s.journal, readEntry{read: read})
+	// Record the read, first one wins - this creates an MVCC dependency
+	if _, seen := s.reads[key]; !seen {
+		s.reads[key] = read
+	}
 	return val, nil
 }
 
@@ -486,7 +486,7 @@ func (s *StateDB) GetStateAndCommittedState(addr common.Address, slot common.Has
 	currentVal, found := s.getStateFromJournal(key)
 	current := fxcommon.DecodeStorage(currentVal)
 
-	// Get committed state from store and journal the read (creates MVCC dependency)
+	// Get committed state from store and record the read (creates MVCC dependency)
 	committedVal, err := s.getStateFromStore(key)
 	if err != nil {
 		panic(fmt.Errorf("GetStateAndCommittedState failed: %w", err))
@@ -685,26 +685,22 @@ func (s *StateDB) RevertToSnapshot(revid int) {
 	s.validRevisions = s.validRevisions[:idx]
 }
 
-// Result returns the read-write set containing all non-reverted operations.
+// Result returns the read-write set: every read from the store, and the non-reverted writes.
 func (s *StateDB) Result() blocks.ReadWriteSet {
-	reads := make(map[string]blocks.KVRead)
 	writes := make(map[string]blocks.KVWrite)
 
 	for _, entry := range s.journal {
-		switch e := entry.(type) {
-		case readEntry:
-			reads[e.read.Key] = e.read
-		case writeEntry:
+		if e, ok := entry.(writeEntry); ok {
 			writes[e.write.Key] = e.write
 		}
 	}
 	s.destroyAccounts(writes)
 
 	rws := blocks.ReadWriteSet{
-		Reads:  make([]blocks.KVRead, 0, len(reads)),
+		Reads:  make([]blocks.KVRead, 0, len(s.reads)),
 		Writes: make([]blocks.KVWrite, 0, len(writes)),
 	}
-	for _, r := range reads {
+	for _, r := range s.reads {
 		rws.Reads = append(rws.Reads, r)
 	}
 	for _, w := range writes {
