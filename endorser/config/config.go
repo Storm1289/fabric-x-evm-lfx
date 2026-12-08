@@ -12,7 +12,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/hyperledger/fabric-x-committer/utils/serve"
+	"github.com/Chaguar/committer/utils/serve"
 
 	"github.com/hyperledger/fabric-x-evm/common"
 )

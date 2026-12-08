@@ -12,6 +12,7 @@ package testimpl
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
@@ -41,12 +42,22 @@ type BlockCutter interface {
 	CutBlock(ctx context.Context) error
 }
 
-// BlockReverter truncates the in-process test network's chain, so that after
-// evm_revert the next block continues from the reverted height instead of the
-// pre-revert tip. Satisfied by *fabrictest.Network. Optional: if the cutter does
-// not implement it, evm_revert rewinds only our own state and block numbers drift.
+// BlockReverter rewinds the in-process test network to a block: its chain, so the
+// next block continues from the reverted height, and the world state it validates
+// transactions against. Satisfied by *fabrictest.Network.
 type BlockReverter interface {
 	Revert(ctx context.Context, num uint64) error
+}
+
+// TestNetwork is the in-process network evm_revert and evm_mine drive. Satisfied
+// by *fabrictest.Network.
+//
+// The endorser state reverts versions along with values, so it only works with
+// a network that rewinds with it. Else every read against a reverted key would
+// lead to an MVCC conflict.
+type TestNetwork interface {
+	BlockCutter
+	BlockReverter
 }
 
 const (
@@ -176,6 +187,37 @@ func (api *HardhatAPI) SetBalance(ctx context.Context, address common.Address, b
 	return nil
 }
 
+// FundAccounts sets every address's wei balance to balance in one priming
+// transaction, blocking until all of them read back. The testnode calls it once
+// at startup, so the known Hardhat EOAs can pay for gas and value transfers.
+//
+// The balances go through the ledger like any other priming write, so the
+// network validates later transactions against them; a no-op when every account
+// already holds balance.
+func (api *HardhatAPI) FundAccounts(ctx context.Context, addresses []common.Address, balance *big.Int) error {
+	if balance == nil || balance.Sign() <= 0 || len(addresses) == 0 {
+		return nil
+	}
+	return api.prime(ctx, "fund accounts",
+		func(p *primer.StatePrimer) {
+			for _, addr := range addresses {
+				p.SetBalance(addr, balance)
+			}
+		},
+		func(ctx context.Context) (bool, error) {
+			for _, addr := range addresses {
+				got, err := api.backend.BalanceAt(ctx, addr, nil)
+				if err != nil {
+					return false, err
+				}
+				if got.Cmp(balance) != 0 {
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+}
+
 // SetCode sets an account's code (hardhat_setCode), blocking until the change is
 // committed and reflected in reads of the account's code. Empty code clears it.
 //
@@ -279,7 +321,9 @@ type EvmAPI struct {
 	fence *txFence
 	// Told when a revert moves the ledger nonces out from under the gateway.
 	nonces NonceResetter
-	cutter BlockCutter
+	// network is rewound with the endorser state on evm_revert and cuts blocks for
+	// evm_mine. Nil only in unit tests that touch neither.
+	network TestNetwork
 	// backend is used by Mine to wait until cut blocks are visible via eth_blockNumber.
 	backend gwapi.Backend
 	// Map snapshot IDs (hex strings) to block numbers
@@ -290,14 +334,14 @@ type EvmAPI struct {
 type NonceResetter interface{ ResetNonces() }
 
 // NewEvmAPI creates a new EVM API instance with LightKVS and Store for state management.
-// cutter and backend may be nil; Mine then returns an error.
-func NewEvmAPI(lightKVS estorage.Revertible, store storage.Revertible, fence *txFence, nonces NonceResetter, cutter BlockCutter, backend gwapi.Backend) *EvmAPI {
+// network and backend may be nil; Mine and Revert then return an error.
+func NewEvmAPI(lightKVS estorage.Revertible, store storage.Revertible, fence *txFence, nonces NonceResetter, network TestNetwork, backend gwapi.Backend) *EvmAPI {
 	return &EvmAPI{
 		lightKVS:  lightKVS,
 		store:     store,
 		fence:     fence,
 		nonces:    nonces,
-		cutter:    cutter,
+		network:   network,
 		backend:   backend,
 		snapshots: make(map[string]uint64),
 	}
@@ -338,6 +382,12 @@ func (api *EvmAPI) Snapshot(ctx context.Context) (string, error) {
 // to restore the database state.
 func (api *EvmAPI) Revert(ctx context.Context, snapshotID string) (bool, error) {
 	hardhatLogger.Debugf("EvmAPI.Revert() called with snapshotID=%s", snapshotID)
+	// Refuse before anything moves: rewinding the endorser state without the
+	// network would leave them disagreeing on every reverted key.
+	if api.network == nil {
+		hardhatLogger.Warnf("EvmAPI.Revert() returning error: no network to revert")
+		return false, errors.New("evm_revert needs a network that reverts with the endorser state")
+	}
 	// mu first, so only one rewind is ever draining the fence at a time.
 	api.mu.Lock()
 	defer api.mu.Unlock()
@@ -370,13 +420,12 @@ func (api *EvmAPI) Revert(ctx context.Context, snapshotID string) (bool, error) 
 		return false, fmt.Errorf("failed to revert LightKVS to block %d: %w", blockNumber, err)
 	}
 
-	// Then the network, so blocks cut after the revert are numbered from the
-	// reverted height.
-	if r, ok := api.cutter.(BlockReverter); ok {
-		if err := r.Revert(ctx, blockNumber); err != nil {
-			hardhatLogger.Warnf("EvmAPI.Revert() returning error: %v", err)
-			return false, fmt.Errorf("failed to revert network to block %d: %w", blockNumber, err)
-		}
+	// Then the network: its world state, so the reverted versions validate, and
+	// its chain, so blocks cut after the revert are numbered from the reverted
+	// height.
+	if err := api.network.Revert(ctx, blockNumber); err != nil {
+		hardhatLogger.Warnf("EvmAPI.Revert() returning error: %v", err)
+		return false, fmt.Errorf("failed to revert network to block %d: %w", blockNumber, err)
 	}
 
 	if err := api.store.RevertToBlock(ctx, blockNumber); err != nil {
@@ -399,7 +448,7 @@ func (api *EvmAPI) Revert(ctx context.Context, snapshotID string) (bool, error) 
 // Returns the new block hash hex when available, otherwise the new height as hex.
 func (api *EvmAPI) Mine(ctx context.Context) (string, error) {
 	hardhatLogger.Debugf("EvmAPI.Mine() called")
-	if err := mineBlocks(ctx, api.cutter, api.backend, 1); err != nil {
+	if err := mineBlocks(ctx, api.network, api.backend, 1); err != nil {
 		return "", err
 	}
 	if api.backend == nil {

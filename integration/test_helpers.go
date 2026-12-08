@@ -27,8 +27,8 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	fxsigner "github.com/Chaguar/common/cmd/common/signer"
 	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
-	fxsigner "github.com/hyperledger/fabric-x-common/cmd/common/signer"
 	"github.com/hyperledger/fabric-x-evm/common"
 	eapi "github.com/hyperledger/fabric-x-evm/endorser/api"
 	eapp "github.com/hyperledger/fabric-x-evm/endorser/app"
@@ -457,7 +457,7 @@ type localHarnessOpts struct {
 	// rather than starting a fresh one. That is what lets two harnesses with
 	// different namespaces share one ledger, which the namespace-isolation
 	// matrix needs (see namespace_isolation.go). fabrictest is namespace-
-	// agnostic — Start ignores its namespace argument entirely — so one network
+	// agnostic and validates against its own world state, so one network
 	// serves any number of them.
 	Network *fabrictest.Network
 
@@ -526,7 +526,7 @@ func newLocalHarness(t *testing.T, logger sdk.Logger, evmConfig execution.EVMCon
 	nw := opts.Network
 	if !bypass {
 		if nw == nil {
-			nw, err = fabrictest.Start(t.Context(), cfg.Network.Namespace, networkType, opts.NetworkConfig, endorsers[0].KVS)
+			nw, err = fabrictest.Start(t.Context(), networkType, opts.NetworkConfig)
 			if err != nil {
 				t.Fatalf("fabrictest.Start: %v", err)
 			}
