@@ -102,6 +102,14 @@ func requireReady(t *testing.T, q *DepGraphQueue, want int) {
 		"expected %d ready, got %d", want, readyCount(q))
 }
 
+// dequeueHash takes the next ready transaction and returns its hash.
+func dequeueHash(t *testing.T, q *DepGraphQueue) common.Hash {
+	t.Helper()
+	got, ok := q.Dequeue()
+	require.True(t, ok)
+	return got.Hash()
+}
+
 // blockWith builds a committed block carrying the given transactions.
 func blockWith(status uint8, txs ...*types.Transaction) *domain.Block {
 	b := &domain.Block{}
@@ -1221,4 +1229,40 @@ func TestDepGraphQueue_RepeatedConflictsAreOneConflict(t *testing.T) {
 		"one transaction appears on the ready list once, however many attempts of it the block carried")
 	require.NotNil(t, q.IsPending(tx.Hash()), "it is still the queue's, awaiting the retry")
 	require.Equal(t, 1, retriesOf(q, tx.Hash()), "one conflict, one attempt spent")
+}
+
+// A conflict for a transaction this queue has not started belongs to an earlier
+// attempt, and this entry's own attempt is still to come, so nothing further is
+// scheduled. Reached the way a resubmission reaches it: the client resubmits a
+// transaction whose earlier attempt is still unresolved, so the entry is fresh
+// and has no node while the conflict belongs to that earlier attempt. The fresh
+// attempt must be left to land, and must not be submitted a second time.
+func TestDepGraphQueue_ConflictForResubmittedUnstartedTxSchedulesNothing(t *testing.T) {
+	q, e := newDepQueue(t)
+	blocker, resubmitted := txWithNonce(1), txWithNonce(2)
+	e.touches(blocker, "balance")
+	e.touches(resubmitted, "balance")
+
+	// blocker holds the key, so the resubmitted tx is tracked but never started.
+	require.NoError(t, q.Enqueue(blocker))
+	requireReady(t, q, 1)
+	require.Equal(t, blocker.Hash(), dequeueHash(t, q))
+	require.NoError(t, q.Enqueue(resubmitted))
+	require.NotNil(t, q.IsPending(resubmitted.Hash()))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"the resubmitted tx waits on the key blocker holds")
+
+	// The earlier attempt's conflict arrives now.
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, resubmitted)),
+		"a conflict for a transaction still awaiting release must not be fatal")
+	require.NotNil(t, q.IsPending(resubmitted.Hash()), "the fresh attempt keeps its entry")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"the conflict must not schedule it ahead of the key it is waiting on")
+
+	// Once the key frees up it runs, exactly once.
+	require.NoError(t, q.Handle(context.Background(), fabricCommittedBlock(blocker)))
+	requireReady(t, q, 1)
+	require.Equal(t, resubmitted.Hash(), dequeueHash(t, q))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"it must not be offered a second time")
 }

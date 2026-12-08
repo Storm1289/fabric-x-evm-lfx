@@ -826,8 +826,39 @@ func (q *DepGraphQueue) untrackOrRetry(
 			// a broken invariant -- a restart or an ambiguous submit failure gets
 			// here too -- so there is nothing for Handle to panic on.
 			q.reportUntrackedConflict(o, blockNum)
+		case q.tracked[o.hash].node == nil:
+			// Conflicted and tracked, but holding no node. Only markReady hands a node
+			// out, so this queue has not started this transaction -- and yet an attempt
+			// for it has already reached a block, which is why nothing is scheduled here.
+			//
+			// Every failure path in submitToManager calls drop, which untracks, so a
+			// tracked entry without a node is never idle: it is either still travelling
+			// towards the dependency manager, or waiting for the manager to release the
+			// key it clashes on. Either way something will run it.
+			//
+			// That is what separates this from the case above. There the entry is gone,
+			// so there is nothing to retry from and the transaction is final. Here one
+			// exists and its own attempt is still to come, so the conflict needs no
+			// action -- and retrying would actively break it. retry appends to the ready
+			// list, and markReady appends again when the manager releases the node,
+			// leaving two copies of one transaction for two workers to submit. It would
+			// also charge this entry's budget for a conflict its attempt did not produce.
+			//
+			// Reachable without a second writer on the namespace: Complete after an
+			// ambiguous submit failure untracks an entry whose envelope is still on its
+			// way to a block, the client resubmits, and the fresh entry is tracked but
+			// unreleased when the earlier attempt's conflict arrives. A legitimate
+			// state, so it is logged rather than treated as one that should not arise.
+			pending = true
+			metrics.Default().TxMVCCUnattributed.Inc()
+			depGraphLogger.Warnf(
+				"[MVCC-UNSTARTED] tx %s conflicted in block %d but this queue has not started "+
+					"it yet, so the conflict belongs to an earlier attempt; this entry keeps its "+
+					"place and nothing further is scheduled. Most likely its earlier attempt was "+
+					"still unresolved when the client resubmitted it",
+				o.hash.Hex(), blockNum)
 		default:
-			// Conflicted and tracked: another attempt if the budget allows.
+			// Conflicted, tracked, and started: another attempt if the budget allows.
 			pending = q.retry(o.hash)
 			if !pending {
 				err = q.giveUp(o, blockNum)

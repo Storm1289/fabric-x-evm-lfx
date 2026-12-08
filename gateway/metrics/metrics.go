@@ -96,6 +96,18 @@ type Metrics struct {
 	// belong to transactions this process never accepted (see
 	// DepGraphQueue.GoLive); the count of those goes to the log instead.
 	TxMVCCUntracked prometheus.Counter
+	// TxMVCCUnattributed counts MVCC conflicts that belong to an attempt other
+	// than the one the entry currently has outstanding, so nothing is scheduled
+	// for them: the attempt this queue is waiting on is still expected to land,
+	// and acting on another attempt's conflict would append a second copy of the
+	// transaction to the ready list.
+	//
+	// Distinct from TxMVCCUntracked: there no entry exists at all and the
+	// transaction is final, whereas here the entry is alive and its own attempt
+	// will resolve it. A trickle is clients resubmitting transactions whose
+	// earlier attempt was still unresolved; a flood means something besides this
+	// gateway is submitting to the namespace.
+	TxMVCCUnattributed prometheus.Counter
 
 	// ── Histograms ────────────────────────────────────────────────────────────
 
@@ -170,6 +182,10 @@ func New() *Metrics {
 			Name: "evm_gateway_tx_mvcc_untracked_total",
 			Help: "Total MVCC conflicts arriving for a transaction this queue has no entry for, which are final and must be resubmitted by the client.",
 		}),
+		TxMVCCUnattributed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evm_gateway_tx_mvcc_unattributed_total",
+			Help: "Total MVCC conflicts belonging to an attempt other than the one the entry has outstanding, for which nothing is scheduled.",
+		}),
 
 		StepLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "evm_gateway_step_latency_seconds",
@@ -194,6 +210,7 @@ func New() *Metrics {
 		m.TxMVCCRetried,
 		m.TxMVCCRetriesExhausted,
 		m.TxMVCCUntracked,
+		m.TxMVCCUnattributed,
 		m.StepLatency,
 		m.QueueDepth,
 	)
