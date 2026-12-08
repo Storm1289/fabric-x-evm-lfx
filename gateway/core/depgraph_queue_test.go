@@ -1098,3 +1098,127 @@ func TestDepGraphQueue_UntrackedConflictStrandsNothing(t *testing.T) {
 	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
 		"nothing was queued behind the dropped conflict")
 }
+
+// oneBlock concatenates the given blocks' transactions into a single block, which
+// is how a block carrying more than one attempt of one transaction is built.
+func oneBlock(bs ...*domain.Block) *domain.Block {
+	out := &domain.Block{BlockNumber: 7}
+	for _, b := range bs {
+		out.Transactions = append(out.Transactions, b.Transactions...)
+	}
+	return out
+}
+
+// retriesOf is the budget charged against a tracked transaction, or -1 if it is
+// not tracked.
+func retriesOf(q *DepGraphQueue, hash common.Hash) int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if t, ok := q.tracked[hash]; ok {
+		return t.retries
+	}
+	return -1
+}
+
+// A block can carry two Fabric attempts of one Ethereum transaction — an
+// ambiguous submit failure untracks one while the client resubmits it, or a
+// second writer sends one — and the committed attempt is the transaction's
+// answer. The conflicted sibling must not be scheduled: its transaction is
+// already decided, and the nonce the retry would spend is spent.
+//
+// Both orders are tested because the fix is in Handle rather than in
+// untrackOrRetry, whose arms cannot tell which of two outcomes is authoritative.
+// Untreated, conflict-first leaves the transaction on the ready list with no
+// entry behind it, and committed-first reports it as an entry the bookkeeping
+// lost and debug-panics.
+func TestDepGraphQueue_DuplicateAttemptsResolveOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(tx *types.Transaction) *domain.Block
+	}{
+		{"conflict first", func(tx *types.Transaction) *domain.Block {
+			return oneBlock(mvccConflictBlockWithRaw(t, tx), fabricCommittedBlock(tx))
+		}},
+		{"committed first", func(tx *types.Transaction) *domain.Block {
+			return oneBlock(fabricCommittedBlock(tx), mvccConflictBlockWithRaw(t, tx))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, e := newDepQueue(t)
+			q.GoLive() // past catch-up, where a lost entry is reported rather than ignored
+			tx := txWithNonce(1)
+			e.touches(tx, "balance")
+
+			require.NoError(t, q.Enqueue(tx))
+			requireReady(t, q, 1)
+			_, ok := q.Dequeue()
+			require.True(t, ok)
+			endorsements := e.calls()
+
+			require.NoError(t, q.Handle(context.Background(), tc.block(tx)))
+
+			require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+				"the committed attempt decides the transaction, so nothing may be offered to a worker again")
+			require.Nil(t, q.IsPending(tx.Hash()), "and it is untracked, exactly once")
+			require.Zero(t, q.InFlight())
+			require.Equal(t, endorsements, e.calls(), "nothing is executed for the collapsed attempt")
+		})
+	}
+}
+
+// The node of a transaction resolved twice in one block goes back to the manager
+// once, so whatever queued behind its keys is released once and is not left
+// waiting.
+func TestDepGraphQueue_DuplicateAttemptsReleaseDependentsOnce(t *testing.T) {
+	q, e := newDepQueue(t)
+	q.GoLive()
+	first, second := txWithNonce(1), txWithNonce(2)
+	e.touches(first, "balance")
+	e.touches(second, "balance")
+
+	require.NoError(t, q.Enqueue(first))
+	requireReady(t, q, 1)
+	_, ok := q.Dequeue()
+	require.True(t, ok)
+	require.NoError(t, q.Enqueue(second))
+	requireReady(t, q, 0) // held behind first's key
+
+	block := oneBlock(mvccConflictBlockWithRaw(t, first), fabricCommittedBlock(first))
+	require.NoError(t, q.Handle(context.Background(), block))
+
+	requireReady(t, q, 1)
+	got, ok := q.Dequeue()
+	require.True(t, ok)
+	require.Equal(t, second.Hash(), got.Hash(), "the dependent goes, and it is the only thing that does")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+// Two conflicted attempts of one transaction in one block are one conflict: the
+// transaction is re-executed once and charged once. Charging twice would spend a
+// budget of one entirely on this block and reach giveUp, which drops the
+// transaction and debug-panics; appending twice would put two live attempts of it
+// on the ready list, the state attribution exists to prevent.
+func TestDepGraphQueue_RepeatedConflictsAreOneConflict(t *testing.T) {
+	e := newKeyedEndorser(t)
+	q := NewDepGraphQueue(&config.DepGraphQueue{MaxMVCCRetries: 1})
+	q.Bind(e)
+	t.Cleanup(q.Close)
+	q.GoLive()
+
+	tx := txWithNonce(1)
+	e.touches(tx, "balance")
+
+	require.NoError(t, q.Enqueue(tx))
+	requireReady(t, q, 1)
+	_, ok := q.Dequeue()
+	require.True(t, ok)
+
+	block := oneBlock(mvccConflictBlockWithRaw(t, tx), mvccConflictBlockWithRaw(t, tx))
+	require.NoError(t, q.Handle(context.Background(), block))
+
+	requireReady(t, q, 1)
+	require.Never(t, func() bool { return readyCount(q) > 1 }, 300*time.Millisecond, 10*time.Millisecond,
+		"one transaction appears on the ready list once, however many attempts of it the block carried")
+	require.NotNil(t, q.IsPending(tx.Hash()), "it is still the queue's, awaiting the retry")
+	require.Equal(t, 1, retriesOf(q, tx.Hash()), "one conflict, one attempt spent")
+}

@@ -688,6 +688,7 @@ func (q *DepGraphQueue) Handle(_ context.Context, block *domain.Block) error {
 	}
 
 	outcomes := make([]txOutcome, 0, len(block.Transactions))
+	at := make(map[common.Hash]int, len(block.Transactions))
 	for _, tx := range block.Transactions {
 		// Counts attempts, not transactions: a retried one is counted again when
 		// its next attempt commits. Stats is a benchmarking aid (see its TODO),
@@ -696,14 +697,54 @@ func (q *DepGraphQueue) Handle(_ context.Context, block *domain.Block) error {
 		if tx.Status == 0 {
 			q.invalid++
 		}
-		outcomes = append(outcomes, txOutcome{
+		o := txOutcome{
 			hash: common.BytesToHash(tx.TxHash),
 			// Only an MVCC conflict is worth another attempt. A bad signature, a
 			// malformed envelope or a duplicate id would fail the same way again.
 			conflicted: tx.FabricTxStatus == blocks.StatusMVCCConflict,
 			tx:         tx.ToEthTx(),
 			from:       common.BytesToAddress(tx.FromAddress),
-		})
+		}
+
+		// One outcome per Ethereum transaction, however many Fabric attempts of it
+		// this block carries. Two are not meant to be in flight together --
+		// Enqueue refuses a hash it already tracks -- but a submission whose
+		// failure was ambiguous leaves one envelope on its way to a block while the
+		// client's resubmission creates a second (see BatchSubmitter, which
+		// Completes on an error that can mean "sent, not accepted"), and a writer
+		// outside this gateway can send one at any time.
+		//
+		// untrackOrRetry resolves a hash once, and collapsing here is what keeps
+		// that true at its only call site. Every arm of its switch reads and then
+		// deletes the same map entry, so a second outcome for a hash it has already
+		// finished finds none and is reported as an entry the bookkeeping lost,
+		// while a second outcome for one it has just retried deletes the entry and
+		// releases the node under an attempt now sitting on the ready list, which
+		// no worker can attribute to anything.
+		//
+		// A finished attempt wins over a conflicted one: it is the authoritative
+		// answer for the Ethereum transaction -- committed, or failed in a way no
+		// further attempt fixes -- so scheduling its conflicted sibling would
+		// re-execute and re-submit a transaction that is already decided.
+		if i, dup := at[o.hash]; dup {
+			if outcomes[i].conflicted && !o.conflicted {
+				outcomes[i] = o
+			}
+			kept := "finished"
+			if outcomes[i].conflicted {
+				kept = "conflicted"
+			}
+			depGraphLogger.Warnf(
+				"DepGraphQueue.Handle() block %d carries more than one attempt of tx %s, which is "+
+					"resolved once, as %s. Two attempts of one transaction are not meant to be in "+
+					"flight together: either an ambiguous submit failure untracked one while the "+
+					"client resubmitted it, or a writer outside this gateway is submitting to the "+
+					"namespace, breaking the single-gateway assumption the dependency graph relies on",
+				block.BlockNumber, o.hash.Hex(), kept)
+			continue
+		}
+		at[o.hash] = len(outcomes)
+		outcomes = append(outcomes, o)
 	}
 
 	// Each error is a state that should not arise: a conflict this queue can no
@@ -739,6 +780,14 @@ type txOutcome struct {
 // committed is the block as it arrived, which recordCommitted needs: it reads the
 // write sets of the entries this pass is about to forget, so it runs first and
 // under the same lock.
+//
+// outcomes carries at most one per hash, which Handle guarantees by collapsing
+// the rest. Every arm below reads and then deletes the same map entry, so a
+// second outcome for a hash already resolved in this pass would be judged
+// against an entry this loop has changed: see Handle for the two states that
+// produces. This function cannot defend itself against them, because which of
+// two outcomes is authoritative is not a question the order they arrive in
+// answers.
 //
 // It returns one error per state that should not have arisen, for the caller to
 // debug-panic on once it is off the lock. Takes q.mu itself.
@@ -799,31 +848,47 @@ func (q *DepGraphQueue) untrackOrRetry(
 	return errs
 }
 
-// retry puts a tracked transaction that conflicted back up for another attempt,
-// reporting whether it had the budget for one. Only a conflict reaches it, and
-// only while the queue is running.
+// retry schedules another execution attempt for a transaction that an MVCC
+// conflict sent back, and reports whether the retry budget allowed one. Only a
+// conflict reaches it, and only while the queue is running. Caller must hold
+// q.mu.
 //
-// It goes straight back on the ready list and keeps the node it already has.
-// Both halves matter:
+// The transaction goes straight back onto the ready list and keeps the
+// dependency-graph node it already has. Both choices are deliberate, because
+// both of the obvious alternatives are wrong.
 //
-//   - The node is what holds the transaction's dependents. Feeding it back would
-//     run freeDependents and release everything queued behind this key, but the
-//     transaction has not written yet — that is what the conflict means — so a
-//     dependent endorsed now would read state missing this write and conflict in
-//     turn. The node goes back only at a final outcome, via untrack.
+// The node stays because it is what holds this transaction's dependents back.
+// Handing it to the manager, as untrack does at a final outcome, would release
+// everything queued behind this transaction's keys. But a conflict means
+// precisely that this transaction has not written yet, so a dependent endorsed
+// now would read a state missing this write and conflict for the same reason.
+// The node goes back only at an outcome that really is final, which is untrack's
+// job.
 //
-//   - Not re-entering the manager is what makes that safe. A transaction sent
-//     back through the admitted channel becomes a second node, while the
-//     detector still holds the first node's keys (dropped only when it is fed
-//     back), so the new node would wait on the held one forever.
+// Not re-entering the admitted channel is what makes keeping the node safe.
+// Re-admitting would build a second node for the same transaction while the
+// dependency detector still holds the first node's keys, which it releases only
+// when that node is fed back to the manager. The second node would then wait on
+// keys the first will never release, deadlocking this transaction and everything
+// behind it.
 //
-// This is sound only while the second execution touches the first's keys, which
-// are what the graph is still protecting — the assumption ReusableEndorsement
-// documents: a key only a re-execution touches is neither protected nor recorded.
+// All of this holds only while the second execution touches the keys the first
+// touched, since those are what the graph is still protecting. That is the
+// assumption ReusableEndorsement documents: a key only a re-execution reaches is
+// neither protected by the graph nor recorded in it.
 //
-// No duplicate check is needed when appending: the conflicted attempt left the
-// ready list when Dequeue served it (see Dequeue). It does not untrack either,
-// so untrackOrRetry stays the only caller of untrack. Caller must hold q.mu.
+// One gap is left open: nothing guards the append against duplicates, and the
+// reason that has been safe is narrow. Within a single block it cannot happen,
+// because the conflicting attempt left the ready list when Dequeue served it and
+// Handle collapses a block's repeated attempts of one hash. But a second
+// envelope for the same transaction, conflicting in a later block, arrives while
+// the copy appended here is still on the list, leaving two live attempts of one
+// transaction. Closing that needs the entry to know an attempt is outstanding,
+// which nothing records; refusing here is not the fix, because a false return
+// means "budget exhausted" and the caller turns that into giveUp, which drops
+// the transaction and debug-panics.
+//
+// retry does not untrack, which keeps untrackOrRetry the only caller of untrack.
 func (q *DepGraphQueue) retry(hash common.Hash) bool {
 	t := q.tracked[hash]
 	if t.retries >= q.maxMVCCRetries {
