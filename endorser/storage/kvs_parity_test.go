@@ -14,6 +14,7 @@ import (
 
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/state"
+	"github.com/hyperledger/fabric-x-sdk/state/pebble"
 )
 
 // kvsBackend names a KVS implementation and describes how to open one. The
@@ -59,12 +60,12 @@ func kvsBackends() []kvsBackend {
 			boundedHistory: true,
 		},
 		{
-			name:   "PebbleKVS",
+			name:   "pebble",
 			newLoc: func(t *testing.T) string { return t.TempDir() },
 			open: func(t *testing.T, loc string, historySize int) KVS {
-				kvs, err := NewPebbleKVS(loc, historySize)
+				kvs, err := pebble.Open(loc, historySize, nil)
 				if err != nil {
-					t.Fatalf("NewPebbleKVS(%q): %v", loc, err)
+					t.Fatalf("pebble.Open(%q): %v", loc, err)
 				}
 				return kvs
 			},
@@ -277,7 +278,7 @@ func TestParityMultipleNamespacesAndColonKeys(t *testing.T) {
 	forEachFreshKVS(t, 8, func(t *testing.T, kvs KVS) {
 		// Include a key containing ':' to prove ns/key composition is
 		// unambiguous (the namespace has no colon, so the split point is well
-		// defined; PebbleKVS length-prefixes the composed key).
+		// defined; pebble.KVS length-prefixes the composed key).
 		mustHandle(t, kvs, blocks.Block{
 			Number: 1,
 			Transactions: []blocks.Transaction{{

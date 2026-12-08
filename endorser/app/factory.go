@@ -9,6 +9,7 @@ package app
 import (
 	"fmt"
 
+	"github.com/hyperledger/fabric-lib-go/common/flogging"
 	"github.com/hyperledger/fabric-x-evm/common"
 	"github.com/hyperledger/fabric-x-evm/endorser/config"
 	"github.com/hyperledger/fabric-x-evm/endorser/core"
@@ -19,6 +20,7 @@ import (
 	efab "github.com/hyperledger/fabric-x-sdk/endorsement/fabric"
 	efabx "github.com/hyperledger/fabric-x-sdk/endorsement/fabricx"
 	"github.com/hyperledger/fabric-x-sdk/state"
+	"github.com/hyperledger/fabric-x-sdk/state/pebble"
 	"github.com/hyperledger/fabric-x-sdk/state/queryservice"
 )
 
@@ -74,7 +76,7 @@ func NewEndorserCore(
 			kvs = baseLightKVS
 		}
 	case config.DBPebble:
-		pebbleKVS, err := storage.NewPebbleKVS(dbCfg.ConnString, dbCfg.HistorySize)
+		pebbleKVS, err := pebble.Open(dbCfg.ConnString, dbCfg.HistorySize, flogging.MustGetLogger("endorser.storage.pebble"))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to initialize store: %w", err)
 		}
