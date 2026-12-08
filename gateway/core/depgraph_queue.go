@@ -155,6 +155,19 @@ type trackedTx struct {
 	reads    []string
 	writes   []string
 
+	// attemptID is the Fabric tx id of the attempt this entry last handed to the
+	// batch submitter, empty if it has handed over none. It is what makes a
+	// conflict attributable: a committed block names the attempt that produced it,
+	// and only that attempt's outcome is this entry's to act on.
+	//
+	// dequeued says a worker has taken the current attempt. It carries no decision
+	// of its own: it only distinguishes an entry that has submitted nothing
+	// because nothing has started it from one whose attempt is being endorsed
+	// right now, and staleConflict abstains on the second rather than judging a
+	// conflict it cannot yet attribute.
+	attemptID string
+	dequeued  bool
+
 	// retries counts the MVCC conflicts this transaction has been re-executed
 	// for. It survives because the tracked entry does: a retried transaction is
 	// never untracked, which also keeps IsPending answering across attempts.
@@ -164,6 +177,56 @@ type trackedTx struct {
 	// conflicted attempt already went through ObserveTxComplete, which deletes
 	// the timestamps, so without this a retry records no latency at all.
 	restartMetrics bool
+}
+
+// staleConflict reports whether a conflict stamped with blockTxID demonstrably
+// belongs to some attempt other than this entry's own, so that acting on it
+// would schedule a transaction that is already scheduled.
+//
+// It only ever answers true when it can prove the mismatch, because the two
+// errors are not symmetric. A conflict wrongly treated as ours costs a
+// duplicate attempt: wasteful, loud, and self-limiting. A conflict wrongly
+// treated as somebody else's leaves the entry pending forever while it holds
+// the graph node that gates every transaction queued behind its keys -- a
+// silent stall of a whole dependency chain. So every uncertain case falls
+// through to the retry that predates attribution, and only certainty skips.
+func (t *trackedTx) staleConflict(blockTxID string) bool {
+	if t.attemptID == "" {
+		if t.dequeued {
+			// A worker holds this attempt but has not submitted it yet: it is being
+			// endorsed, or waiting on the endorsement channel. We cannot attribute
+			// the conflict, so fall through to the retry that predates attribution.
+			// Also the state a queue driven without a gateway is permanently in,
+			// since nothing calls RecordAttempt there, which is why it is not an
+			// alarm.
+			depGraphLogger.Debugf(
+				"DepGraphQueue.staleConflict() tx %s has no submitted attempt to compare against",
+				t.tx.Hash().Hex())
+			return false
+		}
+		// Nothing has even started this entry's attempt, so no committed block can
+		// be reporting on it.
+		return true
+	}
+	if blockTxID == "" {
+		// Unreachable in a debug build: reaching here needs attemptID set, which
+		// only RecordAttempt does and only once the gateway is serving, and Handle
+		// stops a live debug build on a block that names no attempt. Not removable
+		// for that reason, though: DebugPanic is a no-op under -tags release, so a
+		// release build reaches here, and without this branch the comparison below
+		// would read "" as a mismatch and call the conflict somebody else's. That
+		// parks the entry forever holding the node its dependents are queued
+		// behind -- a silent stall rather than the wasted retry this returns. The
+		// branch is the release-mode fallback, not a second guard.
+		msg := fmt.Sprintf(
+			"DepGraphQueue.staleConflict() tx %s: the conflict names no attempt, so it cannot be "+
+				"attributed to one", t.tx.Hash().Hex())
+		depGraphLogger.Error(msg)
+		fc.DebugPanic(msg)
+		// Release build: fall back to the behaviour that predates attribution.
+		return false
+	}
+	return blockTxID != t.attemptID
 }
 
 // DepGraphQueue is a TxQueueInterface backed by the committer's dependency
@@ -557,6 +620,31 @@ func (q *DepGraphQueue) markReady(nodes dependencygraph.TxNodeBatch) {
 			orphans = append(orphans, node)
 			continue
 		}
+		// retry is the other way onto the ready list, and it clears the finished
+		// attempt's identity itself, so anything started here is starting for the first
+		// time -- fresh from Enqueue -- and carries no attempt state. Finding some
+		// means the manager has released one entry twice.
+		//
+		// Starting it anyway is the one thing that must not happen: attempt state says
+		// this transaction has been on the ready list before and is most likely in
+		// flight now, so a second copy is exactly the duplicate attribution exists to
+		// prevent. The node goes back instead, the way an untracked one does, which is
+		// what frees the dependents. The entry is left without a node, so a later
+		// conflict for it reaches the MVCC-UNSTARTED case in untrackOrRetry and
+		// schedules nothing, and a later commit untracks it with nothing left to hand
+		// back. Its attempt state is left alone rather than cleared: nothing reads it
+		// again, and it is the only evidence of what happened.
+		if t.attemptID != "" || t.dequeued {
+			msg := fmt.Sprintf(
+				"DepGraphQueue.markReady() tx %s is being started with attempt state already on it "+
+					"(attemptID=%q dequeued=%v), so it has been on the ready list before; its node is "+
+					"being handed back rather than started a second time",
+				hash.Hex(), t.attemptID, t.dequeued)
+			depGraphLogger.Error(msg)
+			unexpected = append(unexpected, msg)
+			orphans = append(orphans, node)
+			continue
+		}
 		t.node = node
 		t.readyAt = readyAt // STEP 9: stamp when the dep manager released this tx
 		q.ready = append(q.ready, t.tx)
@@ -601,6 +689,9 @@ func (q *DepGraphQueue) Dequeue() (*types.Transaction, bool) {
 	// STEP 10 (DepGraphQueue): measure how long the tx waited in the ready list
 	// after the dep manager released it (STEP 9→10), and report ready-list depth.
 	if t, ok := q.tracked[tx.Hash()]; ok {
+		// A worker now owns this attempt, which is what makes a conflict for it
+		// plausible. See staleConflict.
+		t.dequeued = true
 		if !t.readyAt.IsZero() {
 			metrics.Default().ObserveStep(metrics.StepDepgraphPostRelease, time.Since(t.readyAt))
 		}
@@ -613,6 +704,38 @@ func (q *DepGraphQueue) Dequeue() (*types.Transaction, bool) {
 
 	depGraphLogger.Debugf("DepGraphQueue.Dequeue() returning tx %s", tx.Hash().Hex())
 	return tx, true
+}
+
+// RecordAttempt notes the Fabric tx id of the attempt just handed to the batch
+// submitter, which is what lets a later conflict be attributed to it.
+// Gateway.recordAttempt calls it immediately before submitting, so the record is
+// never later than the envelope it names.
+//
+// An untracked hash is normal and ignored: the state-priming RPCs submit without
+// ever enqueueing, and a transaction can be completed while its endorsement is
+// still in the submitter's channel.
+func (q *DepGraphQueue) RecordAttempt(hash common.Hash, fabricTxID string) {
+	if fabricTxID == "" {
+		// Unreachable in a debug build, where Gateway.fabricTxID has already stopped
+		// on an attempt with no id. Kept as a precondition on an exported method
+		// rather than for its effect: removing it would change nothing, since writing
+		// "" is the same as not writing at all, so this is the assertion and not the
+		// handling. What it buys is that the queue states its own contract -- an
+		// attempt has a name -- independently of the one caller that currently
+		// honours it, and that a caller arriving by some other route cannot silently
+		// switch attribution off for an entry.
+		msg := fmt.Sprintf(
+			"DepGraphQueue.RecordAttempt() tx %s: the attempt being submitted has no Fabric tx id",
+			hash.Hex())
+		depGraphLogger.Error(msg)
+		fc.DebugPanic(msg)
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if t, ok := q.tracked[hash]; ok {
+		t.attemptID = fabricTxID
+	}
 }
 
 // IsPending reports a transaction the queue still tracks.
@@ -688,8 +811,29 @@ func (q *DepGraphQueue) Handle(_ context.Context, block *domain.Block) error {
 	}
 
 	outcomes := make([]txOutcome, 0, len(block.Transactions))
-	at := make(map[common.Hash]int, len(block.Transactions))
 	for _, tx := range block.Transactions {
+		// Every committed transaction names the attempt that produced it, on both
+		// paths a block can arrive by: the delivery parser reads the id out of the
+		// envelope's channel header, and the notification stream out of the
+		// committer's own transaction reference. So an empty one is never a
+		// transaction that went badly -- it means a block path is broken, or a block
+		// was synthesized without one -- and attribution has nothing to work with.
+		// Asserted for every transaction rather than only for conflicts, so a broken
+		// path is caught on the first block instead of the first conflict.
+		//
+		// Only once the queue is live. Before that these are catch-up blocks, carrying
+		// transactions this process never submitted and ids it never minted, and a
+		// ledger with a long history would otherwise take the gateway down on startup
+		// -- the same reason reportUntrackedConflict stays quiet until then.
+		if q.live.Load() && tx.FabricTxID == "" {
+			msg := fmt.Sprintf(
+				"DepGraphQueue.Handle() tx %s in block %d carries no Fabric tx id, so no conflict "+
+					"for it could be attributed to an attempt",
+				common.BytesToHash(tx.TxHash).Hex(), block.BlockNumber)
+			depGraphLogger.Error(msg)
+			fc.DebugPanic(msg)
+		}
+
 		// Counts attempts, not transactions: a retried one is counted again when
 		// its next attempt commits. Stats is a benchmarking aid (see its TODO),
 		// and an attempt is the thing the committer actually saw.
@@ -697,54 +841,18 @@ func (q *DepGraphQueue) Handle(_ context.Context, block *domain.Block) error {
 		if tx.Status == 0 {
 			q.invalid++
 		}
-		o := txOutcome{
+		// One outcome per Fabric attempt, not per Ethereum transaction: collapsing a
+		// block's repeated attempts of one hash needs the entry each names, so it
+		// happens in resolveOutcomes under the lock rather than here.
+		outcomes = append(outcomes, txOutcome{
 			hash: common.BytesToHash(tx.TxHash),
 			// Only an MVCC conflict is worth another attempt. A bad signature, a
 			// malformed envelope or a duplicate id would fail the same way again.
 			conflicted: tx.FabricTxStatus == blocks.StatusMVCCConflict,
 			tx:         tx.ToEthTx(),
 			from:       common.BytesToAddress(tx.FromAddress),
-		}
-
-		// One outcome per Ethereum transaction, however many Fabric attempts of it
-		// this block carries. Two are not meant to be in flight together --
-		// Enqueue refuses a hash it already tracks -- but a submission whose
-		// failure was ambiguous leaves one envelope on its way to a block while the
-		// client's resubmission creates a second (see BatchSubmitter, which
-		// Completes on an error that can mean "sent, not accepted"), and a writer
-		// outside this gateway can send one at any time.
-		//
-		// untrackOrRetry resolves a hash once, and collapsing here is what keeps
-		// that true at its only call site. Every arm of its switch reads and then
-		// deletes the same map entry, so a second outcome for a hash it has already
-		// finished finds none and is reported as an entry the bookkeeping lost,
-		// while a second outcome for one it has just retried deletes the entry and
-		// releases the node under an attempt now sitting on the ready list, which
-		// no worker can attribute to anything.
-		//
-		// A finished attempt wins over a conflicted one: it is the authoritative
-		// answer for the Ethereum transaction -- committed, or failed in a way no
-		// further attempt fixes -- so scheduling its conflicted sibling would
-		// re-execute and re-submit a transaction that is already decided.
-		if i, dup := at[o.hash]; dup {
-			if outcomes[i].conflicted && !o.conflicted {
-				outcomes[i] = o
-			}
-			kept := "finished"
-			if outcomes[i].conflicted {
-				kept = "conflicted"
-			}
-			depGraphLogger.Warnf(
-				"DepGraphQueue.Handle() block %d carries more than one attempt of tx %s, which is "+
-					"resolved once, as %s. Two attempts of one transaction are not meant to be in "+
-					"flight together: either an ambiguous submit failure untracked one while the "+
-					"client resubmitted it, or a writer outside this gateway is submitting to the "+
-					"namespace, breaking the single-gateway assumption the dependency graph relies on",
-				block.BlockNumber, o.hash.Hex(), kept)
-			continue
-		}
-		at[o.hash] = len(outcomes)
-		outcomes = append(outcomes, o)
+			fabricTxID: tx.FabricTxID,
+		})
 	}
 
 	// Each error is a state that should not arise: a conflict this queue can no
@@ -770,6 +878,10 @@ type txOutcome struct {
 	conflicted bool
 	tx         *types.Transaction
 	from       common.Address
+	// fabricTxID names the attempt that produced this outcome. Both block paths
+	// populate it: delivery reads it from the envelope's channel header, and
+	// notification from the committer's own tx reference.
+	fabricTxID string
 }
 
 // untrackOrRetry resolves every transaction in a committed block: each is either
@@ -781,13 +893,13 @@ type txOutcome struct {
 // write sets of the entries this pass is about to forget, so it runs first and
 // under the same lock.
 //
-// outcomes carries at most one per hash, which Handle guarantees by collapsing
-// the rest. Every arm below reads and then deletes the same map entry, so a
-// second outcome for a hash already resolved in this pass would be judged
-// against an entry this loop has changed: see Handle for the two states that
-// produces. This function cannot defend itself against them, because which of
-// two outcomes is authoritative is not a question the order they arrive in
-// answers.
+// outcomes arrives one per Fabric attempt and is collapsed to at most one per
+// hash by resolveOutcomes, which runs first and under the same lock. Every arm
+// below reads and then deletes the same map entry, so a second outcome for a
+// hash already resolved in this pass would be judged against an entry this loop
+// has changed. That is why the collapse is a precondition rather than something
+// this loop could defend itself against: which of two outcomes is authoritative
+// is not a question the order they arrive in answers.
 //
 // It returns one error per state that should not have arisen, for the caller to
 // debug-panic on once it is off the lock. Takes q.mu itself.
@@ -799,6 +911,9 @@ func (q *DepGraphQueue) untrackOrRetry(
 
 	q.mu.Lock()
 	q.recordCommitted(committed)
+	// At most one outcome per transaction from here on, which every arm of the
+	// switch below depends on; see resolveOutcomes.
+	outcomes = q.resolveOutcomes(outcomes, blockNum)
 	for _, o := range outcomes {
 		// Each case answers one question: is this transaction still ours after
 		// this block? A transaction awaiting another attempt is, and keeps its
@@ -879,6 +994,98 @@ func (q *DepGraphQueue) untrackOrRetry(
 	return errs
 }
 
+// resolveOutcomes collapses a block's outcomes to at most one per Ethereum
+// transaction, which is the precondition untrackOrRetry's loop depends on.
+//
+// Two attempts of one transaction are not meant to be in flight together --
+// Enqueue refuses a hash it already tracks -- but a submission whose failure was
+// ambiguous leaves one envelope on its way to a block while the client's
+// resubmission creates a second (see BatchSubmitter, which Completes on an error
+// that can mean "sent, not accepted"), and a writer outside this gateway can
+// send one at any time.
+//
+// Two gates, in this order, because the second depends on the first having run:
+//
+//   - A conflict is a fact about one envelope: it says that attempt lost MVCC,
+//     and nothing about whether this entry's own attempt is still in flight. So
+//     a conflicted outcome naming an attempt this entry did not submit is
+//     dropped. It belongs here rather than in the loop below: if a sibling
+//     outcome for the same hash gives up and untracks the entry first, a foreign
+//     conflict still in the list would then find no entry and be reported as one
+//     the bookkeeping lost -- a debug-panic for a state that never arose.
+//
+//   - A finished attempt then wins over a conflicted one. Finishing is a fact
+//     about the transaction rather than the envelope -- the nonce is consumed and
+//     the outcome is on the ledger -- so it is authoritative whichever attempt
+//     produced it, and scheduling its conflicted sibling would re-execute
+//     something already decided.
+//
+// Dropping foreign conflicts first is also what keeps the second gate honest: an
+// entry has one outstanding attempt, so at most one conflicted outcome per hash
+// survives the first gate, and the second never has to choose between two
+// conflicts it has no way to tell apart.
+//
+// Caller must hold q.mu.
+func (q *DepGraphQueue) resolveOutcomes(outcomes []txOutcome, blockNum uint64) []txOutcome {
+	at := make(map[common.Hash]int, len(outcomes))
+	resolved := make([]txOutcome, 0, len(outcomes))
+	for _, o := range outcomes {
+		if o.conflicted && q.foreignConflict(o) {
+			metrics.Default().TxMVCCUnattributed.Inc()
+			submitted := "none yet"
+			if mine := q.tracked[o.hash].attemptID; mine != "" {
+				submitted = strconv.Quote(mine)
+			}
+			depGraphLogger.Warnf(
+				"[MVCC-STALE] tx %s conflicted in block %d as attempt %q, but the attempt this "+
+					"entry submitted is %s, so the conflict belongs to an attempt already abandoned "+
+					"and nothing is scheduled for it; most likely that earlier attempt reached an "+
+					"orderer despite a submit failure and the client resubmitted it",
+				o.hash.Hex(), blockNum, o.fabricTxID, submitted)
+			continue
+		}
+		i, dup := at[o.hash]
+		if !dup {
+			at[o.hash] = len(resolved)
+			resolved = append(resolved, o)
+			continue
+		}
+		if resolved[i].conflicted && !o.conflicted {
+			resolved[i] = o
+		}
+		kept := "finished"
+		if resolved[i].conflicted {
+			kept = "conflicted"
+		}
+		depGraphLogger.Warnf(
+			"DepGraphQueue.resolveOutcomes() block %d carries more than one attempt of tx %s, "+
+				"which is resolved once, as %s. Two attempts of one transaction are not meant to be "+
+				"in flight together: either an ambiguous submit failure untracked one while the "+
+				"client resubmitted it, or a writer outside this gateway is submitting to the "+
+				"namespace, breaking the single-gateway assumption the dependency graph relies on",
+			blockNum, o.hash.Hex(), kept)
+	}
+	return resolved
+}
+
+// foreignConflict reports whether a conflicted outcome demonstrably belongs to
+// an attempt other than the one its entry has outstanding.
+//
+// It judges only what it can: an entry that exists and holds a node. That leaves
+// the two states with a report of their own -- no entry at all, and an entry
+// nothing has started -- to reach untrackOrRetry's switch and be logged there,
+// rather than disappearing here. The comparison itself is staleConflict's, which
+// abstains unless it can prove the mismatch.
+//
+// Caller must hold q.mu.
+func (q *DepGraphQueue) foreignConflict(o txOutcome) bool {
+	t := q.tracked[o.hash]
+	if t == nil || t.node == nil {
+		return false
+	}
+	return t.staleConflict(o.fabricTxID)
+}
+
 // retry schedules another execution attempt for a transaction that an MVCC
 // conflict sent back, and reports whether the retry budget allowed one. Only a
 // conflict reaches it, and only while the queue is running. Caller must hold
@@ -908,16 +1115,19 @@ func (q *DepGraphQueue) untrackOrRetry(
 // assumption ReusableEndorsement documents: a key only a re-execution reaches is
 // neither protected by the graph nor recorded in it.
 //
-// One gap is left open: nothing guards the append against duplicates, and the
-// reason that has been safe is narrow. Within a single block it cannot happen,
-// because the conflicting attempt left the ready list when Dequeue served it and
-// Handle collapses a block's repeated attempts of one hash. But a second
-// envelope for the same transaction, conflicting in a later block, arrives while
-// the copy appended here is still on the list, leaving two live attempts of one
-// transaction. Closing that needs the entry to know an attempt is outstanding,
-// which nothing records; refusing here is not the fix, because a false return
-// means "budget exhausted" and the caller turns that into giveUp, which drops
-// the transaction and debug-panics.
+// Nothing guards the append against duplicates, and what now makes that safe is
+// the entry's own attempt id. The attempt that conflicted left the ready list
+// when Dequeue served it, resolveOutcomes collapses a block's repeated attempts
+// of one hash, and a second envelope conflicting in a later block is dropped
+// before it ever reaches here, because the attempt it names is not the one this
+// entry submitted: see resolveOutcomes and staleConflict.
+//
+// What remains uncovered is the window staleConflict deliberately abstains on.
+// A worker holding an attempt it has not yet submitted has recorded no id to
+// compare against, so a conflict arriving then is still treated as this entry's
+// and still appends a second copy. Refusing here is not the fix, because a
+// false return means "budget exhausted" and the caller turns that into giveUp,
+// which drops the transaction and debug-panics.
 //
 // retry does not untrack, which keeps untrackOrRetry the only caller of untrack.
 func (q *DepGraphQueue) retry(hash common.Hash) bool {
@@ -930,6 +1140,10 @@ func (q *DepGraphQueue) retry(hash common.Hash) bool {
 	// nothing to reuse, processTx falls through to ExecuteEthTx. The stored one
 	// read state that has since been written, so it must not be submitted.
 	t.end, t.endorsed = sdk.Endorsement{}, false
+	// The attempt that conflicted is finished, so neither its identity nor the
+	// fact that a worker held it may carry over: leaving the id in place would let
+	// a redelivery of that same envelope earn a second, undeserved retry.
+	t.attemptID, t.dequeued = "", false
 	// Restart the ready-list clock and ask Dequeue to restart the per-tx metrics
 	// window, which the finished attempt's ObserveTxComplete has consumed.
 	t.readyAt = time.Now()
