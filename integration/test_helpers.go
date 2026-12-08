@@ -314,7 +314,7 @@ func buildTestHarness(t *testing.T, logger sdk.Logger, cfg config.Config, evmCon
 		Primer:         sp,
 		DBs:            dbs,
 		Synchronizer:   sync,
-		goLive:         func() { goLiveAll(handlers) },
+		goLive:         func() { goLiveAll(gw, handlers) },
 	}
 
 	// With no synchronizer there is no history to replay, so the boundary is now.
@@ -337,11 +337,14 @@ func buildTestHarness(t *testing.T, logger sdk.Logger, cfg config.Config, evmCon
 // remember: they do not build the same components -- the perf one builds no
 // core.Chain at all -- and the boundary is the caller's to know anyway, since
 // only the caller has waited for WaitUntilSynced.
-func goLiveAll(handlers []blocks.BlockHandler) {
+func goLiveAll(gw *core.Gateway, handlers []blocks.BlockHandler) {
 	for _, h := range handlers {
 		if c, ok := h.(*core.Chain); ok {
 			c.GoLive()
 		}
+	}
+	if dq, ok := gw.TxQueue.(*core.DepGraphQueue); ok {
+		dq.GoLive()
 	}
 }
 

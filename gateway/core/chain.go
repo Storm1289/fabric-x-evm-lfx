@@ -41,8 +41,9 @@ type Chain struct {
 }
 
 // GoLive marks the point from which a block arriving here is news rather than
-// history. App.goLive is the only caller: the boundary is one instant, and that
-// function is where it is decided and explained.
+// history. App.goLive is the only caller, and sets DepGraphQueue's own flag in
+// the same breath: the boundary is one instant, and that function is where it is
+// decided and explained.
 //
 // What it buys here: a rejection replayed during catch-up was decided while
 // nobody was listening, and its sender's nonce has long since been spent or

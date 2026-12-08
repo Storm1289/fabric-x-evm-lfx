@@ -337,14 +337,21 @@ func (a *App) monitorRemoteEndorsers(ctx context.Context) {
 // transaction a client is waiting on rather than a block being replayed into
 // state that had not seen it.
 //
-// It is a named function for a single call because the instant is one thing and
-// should have one place: anything that later needs to tell catch-up from live
-// belongs here rather than finding the boundary for itself. Chain uses it to
-// decide how loudly to report a rejection -- during catch-up the sender is long
-// gone and its nonce was spent or abandoned ages ago, so the recovery the line
-// prescribes is addressed to nobody.
+// Both components that turn on the distinction are told here, the instant being
+// one thing that should have one place. Chain uses it to decide how loudly to
+// report a rejection -- during catch-up the sender is long gone and its nonce was
+// spent or abandoned ages ago, so the recovery the line prescribes is addressed
+// to nobody. DepGraphQueue uses it to decide whether an MVCC conflict it has no
+// entry for is a transaction someone lost, which it cannot be for a block that
+// predates the process.
+//
+// A queue that is not a *core.DepGraphQueue has no such notion, so there is
+// nothing to tell it.
 func (a *App) goLive() {
 	a.chain.GoLive()
+	if dq, ok := a.gateway.TxQueue.(*core.DepGraphQueue); ok {
+		dq.GoLive()
+	}
 }
 
 // Run starts the application and blocks until a signal is received or a fatal error occurs.

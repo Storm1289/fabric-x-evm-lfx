@@ -84,6 +84,18 @@ type Metrics struct {
 	// should be unreachable at any budget (see DepGraphQueue.giveUp): it means a
 	// client silently lost a transaction, and why is worth finding out.
 	TxMVCCRetriesExhausted prometheus.Counter
+	// TxMVCCUntracked counts MVCC conflicts arriving for a transaction this queue
+	// has no entry for, which are final: the entry is what would carry a retry,
+	// so without one there is nothing to retry from. Under the single-gateway
+	// assumption it means the entry was lost rather than never created — across a
+	// restart, or to Complete after an ambiguous submit failure — so each one is a
+	// transaction a client must resubmit itself and any non-zero value is worth
+	// investigating.
+	//
+	// Conflicts seen while the queue is catching up are excluded, since those
+	// belong to transactions this process never accepted (see
+	// DepGraphQueue.GoLive); the count of those goes to the log instead.
+	TxMVCCUntracked prometheus.Counter
 
 	// ── Histograms ────────────────────────────────────────────────────────────
 
@@ -154,6 +166,10 @@ func New() *Metrics {
 			Name: "evm_gateway_tx_mvcc_retries_exhausted_total",
 			Help: "Total transactions given up on after using up their MVCC retry budget (no receipt is stored, so the hash reads as unknown).",
 		}),
+		TxMVCCUntracked: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evm_gateway_tx_mvcc_untracked_total",
+			Help: "Total MVCC conflicts arriving for a transaction this queue has no entry for, which are final and must be resubmitted by the client.",
+		}),
 
 		StepLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "evm_gateway_step_latency_seconds",
@@ -177,6 +193,7 @@ func New() *Metrics {
 		m.EndorseErrors,
 		m.TxMVCCRetried,
 		m.TxMVCCRetriesExhausted,
+		m.TxMVCCUntracked,
 		m.StepLatency,
 		m.QueueDepth,
 	)
