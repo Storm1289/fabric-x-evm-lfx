@@ -332,6 +332,21 @@ func (a *App) monitorRemoteEndorsers(ctx context.Context) {
 	}
 }
 
+// goLive marks the one instant that separates history from news: the
+// synchronizer has caught up, so from here a committed block is an outcome for a
+// transaction a client is waiting on rather than a block being replayed into
+// state that had not seen it.
+//
+// It is a named function for a single call because the instant is one thing and
+// should have one place: anything that later needs to tell catch-up from live
+// belongs here rather than finding the boundary for itself. Chain uses it to
+// decide how loudly to report a rejection -- during catch-up the sender is long
+// gone and its nonce was spent or abandoned ages ago, so the recovery the line
+// prescribes is addressed to nobody.
+func (a *App) goLive() {
+	a.chain.GoLive()
+}
+
 // Run starts the application and blocks until a signal is received or a fatal error occurs.
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -346,6 +361,8 @@ func (a *App) Run(ctx context.Context) error {
 	if err := synchronizer.WaitUntilSynced(gctx, a.synchronizer, a.cfg.Synchronizer.SyncTimeout()); err != nil {
 		return err
 	}
+
+	a.goLive()
 
 	// Start gateway worker pool
 	appLogger.Debugf("starting gateway with %d workers", a.cfg.Gateway.WorkerCount)

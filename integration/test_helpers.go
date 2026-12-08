@@ -314,6 +314,13 @@ func buildTestHarness(t *testing.T, logger sdk.Logger, cfg config.Config, evmCon
 		Primer:         sp,
 		DBs:            dbs,
 		Synchronizer:   sync,
+		goLive:         func() { goLiveAll(handlers) },
+	}
+
+	// With no synchronizer there is no history to replay, so the boundary is now.
+	// Otherwise the caller marks it once WaitUntilSynced returns, as App.Run does.
+	if bypass {
+		th.goLive()
 	}
 
 	if err := th.PrimeStateFromJSON(t.Context(), primeDBPath, !bypass); err != nil {
@@ -321,6 +328,21 @@ func buildTestHarness(t *testing.T, logger sdk.Logger, cfg config.Config, evmCon
 	}
 
 	return th, sync, nil
+}
+
+// goLiveAll marks the catch-up/live boundary for every component of a harness
+// that has one, which is App.goLive's counterpart here.
+//
+// It finds them rather than being told, so no HandlerChainFactory has to
+// remember: they do not build the same components -- the perf one builds no
+// core.Chain at all -- and the boundary is the caller's to know anyway, since
+// only the caller has waited for WaitUntilSynced.
+func goLiveAll(handlers []blocks.BlockHandler) {
+	for _, h := range handlers {
+		if c, ok := h.(*core.Chain); ok {
+			c.GoLive()
+		}
+	}
 }
 
 // applyConfigOverrides applies overrides from a map to a config struct using reflection.
@@ -550,6 +572,7 @@ func newFileConfigHarness(t *testing.T, logger sdk.Logger, evmConfig execution.E
 	if err := synchronizer.WaitUntilSynced(t.Context(), sync, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	th.goLive()
 
 	return th, nil
 }
@@ -598,6 +621,7 @@ func newSplitFileConfigHarness(t *testing.T, logger sdk.Logger, evmConfig execut
 	if err := synchronizer.WaitUntilSynced(t.Context(), sync, 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	th.goLive()
 
 	return th, nil
 }
@@ -637,10 +661,13 @@ func NewFabricXTestHarnessWithNotifications(t *testing.T, logger sdk.Logger, evm
 		return nil, err
 	}
 
-	// Wait for the hybrid synchronizer to finish delivery catch-up.
+	// Wait for the hybrid synchronizer to finish delivery catch-up, and only then
+	// mark the harness live: every block up to here is history this process is
+	// replaying, which is what a run against an already-used network delivers.
 	if err := synchronizer.WaitUntilSynced(t.Context(), sync, 60*time.Second); err != nil {
 		return nil, fmt.Errorf("timed out waiting for sync: %w", err)
 	}
+	th.goLive()
 
 	return th, nil
 }
@@ -755,6 +782,10 @@ type TestHarness struct {
 	ethChainConfig *params.ChainConfig
 	Primer         *primer.StatePrimer
 	Synchronizer   synchronizer.Synchronizer
+
+	// goLive is set by buildTestHarness over the components its factory produced.
+	// See goLiveAll.
+	goLive func()
 }
 
 func (th *TestHarness) Stop() error {

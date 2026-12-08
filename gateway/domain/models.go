@@ -37,6 +37,18 @@ type Transaction struct {
 	// nonce is consumed for, reverts included, so FabricTxStatus.Valid() is the one
 	// test for a Fabric-valid commit.
 	FabricTxStatus blocks.Status
+	// FabricRawCode and FabricReason are the ledger-specific code behind
+	// FabricTxStatus and its name, as the committer reported them -- for Fabric-X,
+	// a committerpb.Status such as 2/"ABORTED_SIGNATURE_INVALID". FabricTxStatus
+	// is a lossy summary of them: it collapses every code at or above 100 into
+	// StatusMalformed, so the raw pair is the only way to say which malformation
+	// occurred.
+	//
+	// They exist for diagnostics on the ingest path and are deliberately not
+	// stored: a rejected transaction never reaches the database (see
+	// Chain.Handle), so a row read back from it leaves both at their zero values.
+	FabricRawCode int32
+	FabricReason  string
 	// GasUsed is the gas the transaction used; CumulativeGasUsed adds that of
 	// every earlier transaction in the block.
 	GasUsed           uint64
