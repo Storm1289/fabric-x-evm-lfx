@@ -34,6 +34,7 @@ import (
 	"github.com/hyperledger/fabric-x-evm/gateway/api/filters"
 	"github.com/hyperledger/fabric-x-evm/gateway/config"
 	"github.com/hyperledger/fabric-x-evm/gateway/core"
+	"github.com/hyperledger/fabric-x-evm/gateway/metrics"
 	"github.com/hyperledger/fabric-x-evm/gateway/storage"
 	"github.com/hyperledger/fabric-x-evm/gateway/testimpl"
 	"github.com/hyperledger/fabric-x-evm/gateway/testimpl/primer"
@@ -53,6 +54,13 @@ type App struct {
 	filterAPI     *filters.FilterAPI
 	rpcServer     *rpc.Server
 	httpServer    *http.Server
+	metricsServer *http.Server
+
+	// beforeServe runs once the initial sync is done and the gateway has started,
+	// before the HTTP server accepts requests. The testnode funds its test
+	// accounts here: funding is a ledger transaction, so it needs a running
+	// synchronizer. Nil outside the testnode.
+	beforeServe func(ctx context.Context) error
 }
 
 // Gateway returns the inner gateway, e.g. for use in tests.
@@ -158,17 +166,18 @@ type testRPCDeps struct {
 	// accountsPath is the file the server-side signing keys are loaded from.
 	accountsPath string
 
-	// cutter is the in-process network: it cuts empty blocks for hardhat_mine /
-	// evm_mine. Required; buildApp rejects a nil cutter.
-	cutter testimpl.BlockCutter
+	// network is the in-process network: it cuts empty blocks for hardhat_mine /
+	// evm_mine and rewinds with the endorser state on evm_revert. Required;
+	// buildApp rejects a nil network.
+	network testimpl.TestNetwork
 }
 
 // buildApp wires up the gateway from a pre-built local endorser and pre-built remote
 // endorsers. extraHandlers are prepended to the synchronizer handler list, ahead of
 // chain/gateway. test enables the test RPC surface; pass nil in production.
 func buildApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer, logger sdk.Logger, local eapi.Service, remotes []eapi.Service, test *testRPCDeps, extraHandlers ...blocks.BlockHandler) (*App, error) {
-	if test != nil && test.cutter == nil {
-		return nil, fmt.Errorf("test RPC enabled but no block cutter was supplied")
+	if test != nil && test.network == nil {
+		return nil, fmt.Errorf("test RPC enabled but no in-process network was supplied")
 	}
 
 	orderers := make([]network.OrdererConf, len(cfg.Gateway.Orderers))
@@ -242,6 +251,7 @@ func buildApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer, logge
 
 	// Create RPC server - use test server if explicitly enabled
 	var rpcServer *rpc.Server
+	var beforeServe func(ctx context.Context) error
 	if test != nil {
 		// UNSAFE: Test RPC methods enabled - load test accounts
 		appLogger.Warn("Test RPC methods enabled (eth_accounts, eth_sendTransaction)")
@@ -252,14 +262,6 @@ func buildApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer, logge
 			filterAPI.Close()
 			return nil, fmt.Errorf("failed to load test accounts: %w", err)
 		}
-
-		// Pre-fund known Hardhat test EOAs so value transfers pass the balance
-		// check (issue #254). Test RPC / testnode only. Production accounts stay at zero.
-		if err := testimpl.FundTestAccounts(ctx, test.kvs, cfg.Network.Namespace, testAccountMgr.Addresses, testimpl.DefaultTestAccountBalance); err != nil {
-			filterAPI.Close()
-			return nil, fmt.Errorf("failed to fund test accounts: %w", err)
-		}
-		appLogger.Infof("Funded %d test accounts with %s wei each", len(testAccountMgr.Addresses), testimpl.DefaultTestAccountBalance.String())
 
 		revertibleKVS, okKVS := test.kvs.(estorage.Revertible)
 		if !okKVS {
@@ -288,10 +290,21 @@ func buildApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer, logge
 			return nil, fmt.Errorf("failed to create state primer: %w", err)
 		}
 
-		rpcServer, err = testimpl.NewTestServer(gateway, testAccountMgr.Addresses, testAccountMgr.PrivateKeys, revertibleKVS, snapshotStore, gateway.TxQueue, testGate, statePrimer, filterAPI, test.cutter)
+		hardhat := testimpl.NewHardhatAPI(statePrimer, gateway, test.network)
+		rpcServer, err = testimpl.NewTestServer(gateway, testAccountMgr.Addresses, testAccountMgr.PrivateKeys, revertibleKVS, snapshotStore, gateway.TxQueue, testGate, hardhat, filterAPI, test.network)
 		if err != nil {
 			filterAPI.Close()
 			return nil, err
+		}
+
+		// Pre-fund known Hardhat test EOAs so value transfers pass the balance
+		// check (issue #254). Test RPC / testnode only. Production accounts stay at zero.
+		beforeServe = func(ctx context.Context) error {
+			if err := hardhat.FundAccounts(ctx, testAccountMgr.Addresses, testimpl.DefaultTestAccountBalance); err != nil {
+				return fmt.Errorf("failed to fund test accounts: %w", err)
+			}
+			appLogger.Infof("Funded %d test accounts with %s wei each", len(testAccountMgr.Addresses), testimpl.DefaultTestAccountBalance.String())
+			return nil
 		}
 	} else {
 		// Production server without test methods
@@ -311,6 +324,7 @@ func buildApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer, logge
 		chain:         chain,
 		filterAPI:     filterAPI,
 		rpcServer:     rpcServer,
+		beforeServe:   beforeServe,
 	}, nil
 }
 
@@ -332,6 +346,28 @@ func (a *App) monitorRemoteEndorsers(ctx context.Context) {
 	}
 }
 
+// goLive marks the one instant that separates history from news: the
+// synchronizer has caught up, so from here a committed block is an outcome for a
+// transaction a client is waiting on rather than a block being replayed into
+// state that had not seen it.
+//
+// Both components that turn on the distinction are told here, the instant being
+// one thing that should have one place. Chain uses it to decide how loudly to
+// report a rejection -- during catch-up the sender is long gone and its nonce was
+// spent or abandoned ages ago, so the recovery the line prescribes is addressed
+// to nobody. DepGraphQueue uses it to decide whether an MVCC conflict it has no
+// entry for is a transaction someone lost, which it cannot be for a block that
+// predates the process.
+//
+// A queue that is not a *core.DepGraphQueue has no such notion, so there is
+// nothing to tell it.
+func (a *App) goLive() {
+	a.chain.GoLive()
+	if dq, ok := a.gateway.TxQueue.(*core.DepGraphQueue); ok {
+		dq.GoLive()
+	}
+}
+
 // Run starts the application and blocks until a signal is received or a fatal error occurs.
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -347,9 +383,17 @@ func (a *App) Run(ctx context.Context) error {
 		return err
 	}
 
+	a.goLive()
+
 	// Start gateway worker pool
 	appLogger.Debugf("starting gateway with %d workers", a.cfg.Gateway.WorkerCount)
 	a.gateway.Start(gctx)
+
+	if a.beforeServe != nil {
+		if err := a.beforeServe(gctx); err != nil {
+			return err
+		}
+	}
 
 	// Serve this org's own endorser over gRPC when configured, so other orgs
 	// can reach it. cfg.Endorser itself is nil for the self-contained testnode
@@ -373,6 +417,17 @@ func (a *App) Run(ctx context.Context) error {
 		return nil
 	})
 
+	if addr := a.cfg.Monitoring.Endpoint; addr != "" {
+		a.metricsServer = newMetricsHTTPServer(addr)
+		g.Go(func() error {
+			appLogger.Infof("Prometheus metrics listening on http://%s/metrics", addr)
+			if err := a.metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				return err
+			}
+			return nil
+		})
+	}
+
 	// Shutdown trigger: fires when any goroutine fails or context is canceled
 	g.Go(func() error {
 		<-gctx.Done()
@@ -380,6 +435,13 @@ func (a *App) Run(ctx context.Context) error {
 	})
 
 	return g.Wait()
+}
+
+// newMetricsHTTPServer serves metrics.Default().Handler() at /metrics.
+func newMetricsHTTPServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", metrics.Default().Handler())
+	return &http.Server{Addr: addr, Handler: mux}
 }
 
 // Shutdown performs graceful shutdown of all application components.
@@ -394,6 +456,15 @@ func (a *App) Shutdown() error {
 			appLogger.Warnf("HTTP server shutdown error: %v", err)
 		} else {
 			appLogger.Debug("HTTP server stopped")
+		}
+	}
+
+	if a.metricsServer != nil {
+		appLogger.Debug("shutting down metrics server...")
+		if err := a.metricsServer.Shutdown(shutdownCtx); err != nil {
+			appLogger.Warnf("metrics server shutdown error: %v", err)
+		} else {
+			appLogger.Debug("metrics server stopped")
 		}
 	}
 

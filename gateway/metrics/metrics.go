@@ -84,6 +84,30 @@ type Metrics struct {
 	// should be unreachable at any budget (see DepGraphQueue.giveUp): it means a
 	// client silently lost a transaction, and why is worth finding out.
 	TxMVCCRetriesExhausted prometheus.Counter
+	// TxMVCCUntracked counts MVCC conflicts arriving for a transaction this queue
+	// has no entry for, which are final: the entry is what would carry a retry,
+	// so without one there is nothing to retry from. Under the single-gateway
+	// assumption it means the entry was lost rather than never created — across a
+	// restart, or to Complete after an ambiguous submit failure — so each one is a
+	// transaction a client must resubmit itself and any non-zero value is worth
+	// investigating.
+	//
+	// Conflicts seen while the queue is catching up are excluded, since those
+	// belong to transactions this process never accepted (see
+	// DepGraphQueue.GoLive); the count of those goes to the log instead.
+	TxMVCCUntracked prometheus.Counter
+	// TxMVCCUnattributed counts MVCC conflicts that belong to an attempt other
+	// than the one the entry currently has outstanding, so nothing is scheduled
+	// for them: the attempt this queue is waiting on is still expected to land,
+	// and acting on another attempt's conflict would append a second copy of the
+	// transaction to the ready list.
+	//
+	// Distinct from TxMVCCUntracked: there no entry exists at all and the
+	// transaction is final, whereas here the entry is alive and its own attempt
+	// will resolve it. A trickle is clients resubmitting transactions whose
+	// earlier attempt was still unresolved; a flood means something besides this
+	// gateway is submitting to the namespace.
+	TxMVCCUnattributed prometheus.Counter
 
 	// ── Histograms ────────────────────────────────────────────────────────────
 
@@ -154,6 +178,14 @@ func New() *Metrics {
 			Name: "evm_gateway_tx_mvcc_retries_exhausted_total",
 			Help: "Total transactions given up on after using up their MVCC retry budget (no receipt is stored, so the hash reads as unknown).",
 		}),
+		TxMVCCUntracked: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evm_gateway_tx_mvcc_untracked_total",
+			Help: "Total MVCC conflicts arriving for a transaction this queue has no entry for, which are final and must be resubmitted by the client.",
+		}),
+		TxMVCCUnattributed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evm_gateway_tx_mvcc_unattributed_total",
+			Help: "Total MVCC conflicts belonging to an attempt other than the one the entry has outstanding, for which nothing is scheduled.",
+		}),
 
 		StepLatency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "evm_gateway_step_latency_seconds",
@@ -177,6 +209,8 @@ func New() *Metrics {
 		m.EndorseErrors,
 		m.TxMVCCRetried,
 		m.TxMVCCRetriesExhausted,
+		m.TxMVCCUntracked,
+		m.TxMVCCUnattributed,
 		m.StepLatency,
 		m.QueueDepth,
 	)

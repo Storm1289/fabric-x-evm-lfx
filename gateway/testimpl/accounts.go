@@ -14,12 +14,19 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 )
+
+// DefaultTestAccountBalance is Hardhat Network's default genesis balance per
+// account: 10_000 ETH. Matches @nomicfoundation/hardhat-network-helpers and
+// testdata/openzeppelin-contracts/test/helpers/account.js.
+var DefaultTestAccountBalance = new(big.Int).Mul(big.NewInt(10_000), big.NewInt(params.Ether))
 
 //go:embed test_accounts.json
 var embeddedTestAccounts []byte

@@ -12,7 +12,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/hyperledger/fabric-x-committer/utils/serve"
+	"github.com/Chaguar/committer/utils/serve"
 
 	"github.com/hyperledger/fabric-x-evm/common"
 )
@@ -68,7 +68,7 @@ const (
 	DBSQLite = "sqlite"
 	// DBMemory is the in-memory LightKVS. Lost on restart; supports both protocols.
 	DBMemory = "memory"
-	// DBPebble is the pebble-backed PebbleKVS. Persistent; supports both protocols.
+	// DBPebble is the SDK's pebble store (state/pebble). Persistent; supports both protocols.
 	DBPebble = "pebble"
 	// DBQueryService keeps no local state and reads from the committer's query
 	// service. Fabric-X only. The query service's defaults are tuned for bulk

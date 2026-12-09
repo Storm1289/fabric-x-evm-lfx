@@ -42,7 +42,7 @@ type BlockHandler interface {
 // that carried none for this namespace, or none that were EVM proposals. The handler
 // chain is entitled to a contiguous sequence: the delivery path forwards empty blocks
 // for exactly that reason (see synchronizer.nsFilter), the persistent stores take
-// ledger height from what they are handed (see storage.PebbleKVS.Handle), and a hole
+// ledger height from what they are handed (see the SDK's pebble.KVS.Handle), and a hole
 // in the sequence is indistinguishable downstream from a block that went missing.
 // An empty block is unambiguous; a gap is not.
 //

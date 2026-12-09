@@ -31,6 +31,12 @@ type Revertible interface {
 // and switches its history from a wrapping ring buffer to an oldest-first list. It
 // can be rewound to any point in its bounded window; once the window is full the
 // oldest snapshot is forgotten, and reads or reverts to it return an error.
+//
+// Revert it only together with the ledger that validates its read sets, to the
+// same block (testimpl.EvmAPI.Revert does both). RevertToBlock rolls versions
+// back, so against a ledger that keeps them, every read of a reverted key is an
+// MVCC conflict. A real committer never rolls back; this store is for the
+// testnode only.
 type RevertibleLightKVS struct {
 	*LightKVS
 
@@ -204,23 +210,9 @@ func (kvs *RevertibleLightKVS) applyBlockSequential(blockNum uint64, updates []K
 	return nil
 }
 
-// RevertToBlock reverts the current state to a specific block number from history.
-// It searches through the history for a snapshot matching the requested block number,
-// and if found, merges it with the current snapshot to preserve version information.
-//
-// Deletes are stored as tombstones (see applyUpdates), so a key present in the
-// target snapshot is always still present in the current one too - the merge
-// only ever has to reconcile two cases:
-//   - Key present in target: use target's value/delete-state (the reverted
-//     state) but current's version info, so future writes don't collide with
-//     the real ledger's MVCC counter.
-//   - Key present only in current (written for the first time after target):
-//     it must read back with no live value, so give it a nil value -- not a
-//     tombstone, which MVCC validation treats as an absent key and so demands a
-//     nil read-set version for -- still with current's version info.
-//
-// This ensures that when we revert and simulate new transactions, the read dependencies
-// will match the actual versions in the peer's ledger, avoiding MVCC conflicts.
+// RevertToBlock rewinds the current state to a block number from history:
+// values and versions both come back as they were at that block, and keys first
+// written after it are gone. Only for fabrictest: a real committer never rolls back.
 //
 // If the requested block number matches the current snapshot, it's a no-op and returns success.
 // Like newSnapshot, falls back to the nearest older snapshot when there's no exact
@@ -254,9 +246,7 @@ func (kvs *RevertibleLightKVS) RevertToBlock(blockNumber uint64) error {
 	revertLogger.Debugf("RevertibleLightKVS.RevertToBlock() searching history snapshots: %v", availableBlocks)
 
 	// Search history for the requested block number, keeping the LAST match
-	// rather than the first. Startup funding writes its state at the current
-	// height without advancing it, so block 0 exists twice: empty, then funded.
-	// Also track the nearest older snapshot as a fallback (see newSnapshot):
+	// rather than the first, in case a block number appears twice. Also track the nearest older snapshot as a fallback (see newSnapshot):
 	// an empty block leaves no exact entry to find.
 	var targetSnapshot, bestSnapshot *Snapshot
 	targetIndex, bestIndex := -1, -1
@@ -287,59 +277,16 @@ func (kvs *RevertibleLightKVS) RevertToBlock(blockNumber uint64) error {
 		return fmt.Errorf("cannot revert: snapshot not found for block number %d", blockNumber)
 	}
 
-	revertLogger.Debugf("RevertibleLightKVS.RevertToBlock() found target snapshot at block %d (requested %d), performing merge", targetSnapshot.BlockNumber, blockNumber)
+	revertLogger.Debugf("RevertibleLightKVS.RevertToBlock() found target snapshot at block %d (requested %d)", targetSnapshot.BlockNumber, blockNumber)
 
-	// Create the merged snapshot. Since deletes are tombstones (not removals),
-	// every key in targetSnapshot.Data is guaranteed to still be present in
-	// currentSnapshot.Data (data only ever accumulates going forward through
-	// history), so currentSnapshot.Data's keyset is a superset of target's and
-	// a single pass over it is sufficient.
-	mergedData := make(map[string]*ValueVersion, len(currentSnapshot.Data))
-	for key, currentValue := range currentSnapshot.Data {
-		if targetValue, existsInTarget := targetSnapshot.Data[key]; existsInTarget {
-			// Key existed as of target: use its value/delete-state (the
-			// reverted state) but current's version info.
-			mergedData[key] = &ValueVersion{
-				Value:    targetValue.Value,
-				BlockNum: currentValue.BlockNum,
-				TxNum:    currentValue.TxNum,
-				Version:  currentValue.Version,
-				TxID:     currentValue.TxID,
-				IsDelete: targetValue.IsDelete,
-			}
-			continue
-		}
-
-		// Key was created after target snapshot: it must read back with no live
-		// value, but its version info still needs to track the real ledger.
-		//
-		// A nil value, not a tombstone. Both forms read back empty, since
-		// getStateFromStore serves record.Value either way, but only this one
-		// survives MVCC validation under monotonic versions: blocks.MVCCValidator
-		// folds an IsDelete record into its "no record" case, which demands a nil
-		// read-set version, while getStateFromStore attaches the version of every
-		// Fabric-X read. A synthesized tombstone therefore made each such read
-		// conflict for good, exhausting the gateway's retries. No delete flag ever
-		// reaches this store under Fabric-X anyway -- the endorsement builder turns
-		// a delete into a nil value and the decoder never rebuilds the flag -- so
-		// inventing one here described a state the ledger cannot hold.
-		mergedData[key] = &ValueVersion{
-			Value:    nil,
-			BlockNum: currentValue.BlockNum,
-			TxNum:    currentValue.TxNum,
-			Version:  currentValue.Version,
-			TxID:     currentValue.TxID,
-		}
-	}
-
-	// Create the merged snapshot
-	mergedSnapshot := &Snapshot{
+	// Snapshots are never mutated after they are stored, so the target's data
+	// can be shared as is.
+	reverted := &Snapshot{
 		BlockNumber: blockNumber,
-		Data:        mergedData,
+		Data:        targetSnapshot.Data,
 	}
 
-	// Atomically swap in the merged snapshot
-	kvs.Current.Store(mergedSnapshot)
+	kvs.Current.Store(reverted)
 
 	// Drop all future snapshots after the revert point, but keep the past snapshots.
 	count := int(kvs.NextIndex.Load())
@@ -350,6 +297,6 @@ func (kvs *RevertibleLightKVS) RevertToBlock(blockNumber uint64) error {
 		kvs.NextIndex.Store(uint32(targetIndex))
 	}
 
-	revertLogger.Debugf("RevertibleLightKVS.RevertToBlock() successfully reverted to block %d with merged state and trimmed future history", blockNumber)
+	revertLogger.Debugf("RevertibleLightKVS.RevertToBlock() successfully reverted to block %d and trimmed future history", blockNumber)
 	return nil
 }

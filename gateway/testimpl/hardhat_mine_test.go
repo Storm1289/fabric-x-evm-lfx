@@ -41,6 +41,9 @@ func (f *fakeCutter) CutBlock(context.Context) error {
 	return nil
 }
 
+// Revert makes fakeCutter a TestNetwork; the tests using it don't revert.
+func (f *fakeCutter) Revert(context.Context, uint64) error { return nil }
+
 // mineBackend is a Backend that only implements BlockNumber for mine wait tests.
 type mineBackend struct {
 	api.Backend

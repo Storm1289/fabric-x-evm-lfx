@@ -14,13 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chaguar/committer/service/coordinator/dependencygraph"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
-	"github.com/hyperledger/fabric-x-committer/service/coordinator/dependencygraph"
 	sdk "github.com/hyperledger/fabric-x-sdk"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
 
 	fxcommon "github.com/hyperledger/fabric-x-evm/common"
 	"github.com/hyperledger/fabric-x-evm/gateway/config"
@@ -101,12 +102,31 @@ func requireReady(t *testing.T, q *DepGraphQueue, want int) {
 		"expected %d ready, got %d", want, readyCount(q))
 }
 
+// dequeueHash takes the next ready transaction and returns its hash.
+func dequeueHash(t *testing.T, q *DepGraphQueue) common.Hash {
+	t.Helper()
+	got, ok := q.Dequeue()
+	require.True(t, ok)
+	return got.Hash()
+}
+
 // blockWith builds a committed block carrying the given transactions.
+//
+// Every transaction gets a Fabric tx id, because a real block always carries one
+// and DepGraphQueue.Handle treats an empty one as a broken block path. The value
+// stands for "whatever attempt the committer reported", distinct per transaction
+// and deliberately unlike an Ethereum hash so the two cannot be confused; a test
+// that cares which attempt a conflict belongs to sets it explicitly instead (see
+// mvccConflictBlockForAttempt).
 func blockWith(status uint8, txs ...*types.Transaction) *domain.Block {
 	b := &domain.Block{}
 	for _, tx := range txs {
 		h := tx.Hash()
-		b.Transactions = append(b.Transactions, domain.Transaction{TxHash: h.Bytes(), Status: status})
+		b.Transactions = append(b.Transactions, domain.Transaction{
+			TxHash:     h.Bytes(),
+			Status:     status,
+			FabricTxID: "committed-attempt-for-" + h.Hex(),
+		})
 	}
 	return b
 }
@@ -730,8 +750,8 @@ func TestProcessTx_ReusesQueueEndorsement(t *testing.T) {
 }
 
 // mvccConflictBlockWithRaw is mvccConflictBlock with RawTx populated, as a real
-// block always has it. Without the raw bytes a transaction the queue does not
-// track cannot be reconstructed, so adoption needs them.
+// block always has it. The bytes are what let a conflict report name the nonce
+// of a transaction the queue has no entry for.
 func mvccConflictBlockWithRaw(t *testing.T, txs ...*types.Transaction) *domain.Block {
 	t.Helper()
 	b := mvccConflictBlock(txs...)
@@ -749,6 +769,18 @@ func mvccConflictBlock(txs ...*types.Transaction) *domain.Block {
 	b := blockWith(0, txs...)
 	for i := range b.Transactions {
 		b.Transactions[i].FabricTxStatus = blocks.StatusMVCCConflict
+	}
+	return b
+}
+
+// mvccConflictBlockForAttempt is mvccConflictBlock stamped with the Fabric tx id
+// of the attempt that produced the conflict, which is what a committed block
+// carries: the committer reports on the envelope it ordered, not on the Ethereum
+// transaction in the abstract.
+func mvccConflictBlockForAttempt(id string, txs ...*types.Transaction) *domain.Block {
+	b := mvccConflictBlock(txs...)
+	for i := range b.Transactions {
+		b.Transactions[i].FabricTxID = id
 	}
 	return b
 }
@@ -952,71 +984,97 @@ func TestDepGraphQueue_DeterministicFailuresAreNotRetried(t *testing.T) {
 	}
 }
 
-// The crash case: a transaction that was in flight when the process died comes
-// back as an MVCC conflict with nothing tracking it. That is exactly what the
-// retry is for, so the queue adopts it rather than dropping it.
-func TestDepGraphQueue_UntrackedConflictIsAdopted(t *testing.T) {
+// An MVCC conflict arriving for a transaction the queue has no entry for is
+// final: the entry is what would carry a retry across attempts, so without one
+// there is nothing to retry from. It is reported and dropped, not rescheduled.
+//
+// The queue used to manufacture an entry and submit the transaction again, which
+// covered one of six crash-loss windows while the others stayed silent, submitted
+// on behalf of a caller that no longer existed, and on an empty-store replay
+// could commit a transaction its sender had long abandoned.
+func TestDepGraphQueue_UntrackedConflictIsFinal(t *testing.T) {
 	q, e := newDepQueue(t)
 	tx := txWithNonce(1)
 	e.touches(tx, "balance")
 
-	// No Enqueue: as far as this queue is concerned the transaction is unknown,
-	// which is how a pre-crash submission looks after a restart.
+	// No Enqueue: as far as this queue is concerned the transaction is unknown.
 	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, tx)))
 
-	requireReady(t, q, 1)
-	got, ok := q.Dequeue()
-	require.True(t, ok)
-	require.Equal(t, tx.Hash(), got.Hash())
-	require.NotNil(t, q.IsPending(tx.Hash()), "the adopted transaction is tracked like any other")
-
-	require.NoError(t, q.Handle(context.Background(), fabricCommittedBlock(tx)))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"an untracked conflict must not be scheduled")
+	require.Nil(t, q.IsPending(tx.Hash()), "and must not be tracked, so the hash answers null")
 	require.Zero(t, q.InFlight())
+	require.Zero(t, e.calls(), "nothing is executed for it")
 }
 
-// An adopted transaction gets a budget too, so a key that is permanently
-// contended cannot make it cycle forever.
-func TestDepGraphQueue_AdoptedConflictHasABudget(t *testing.T) {
-	e := newKeyedEndorser(t)
-	q := NewDepGraphQueue(&config.DepGraphQueue{MaxMVCCRetries: 1})
-	q.Bind(e)
-	t.Cleanup(q.Close)
-
+// Once the queue is live the same event is a loss worth reporting -- a
+// transaction this gateway accepted is final and has no receipt -- but it is not
+// a broken invariant, so it is logged and dropped rather than panicked on.
+//
+// What makes that the difference between a log line and an outage: a transaction
+// in flight when the process restarts is submitted by one process and answered to
+// the next, which has no entry for it, and an ambiguous submit failure has
+// Complete drop the entry while the envelope may already be at the orderer.
+// Neither is a bug, so neither belongs behind DebugPanic, which is reserved for
+// a state that cannot arise -- this one arises on an ordinary restart.
+func TestDepGraphQueue_UntrackedConflictWhenLiveIsLoggedNotFatal(t *testing.T) {
+	logs := observeCoreLogs(t)
+	q, e := newDepQueue(t)
+	q.GoLive()
 	tx := txWithNonce(1)
 	e.touches(tx, "balance")
 
-	// Adoption consumes the first attempt, so with a budget of one the next
-	// conflict is the end of it.
-	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, tx)))
-	requireReady(t, q, 1)
-	_, ok := q.Dequeue()
-	require.True(t, ok)
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, tx)),
+		"a restart with work in flight must not bring the gateway down")
 
-	exhaust := func() { _ = q.Handle(context.Background(), mvccConflictBlockWithRaw(t, tx)) }
-	if fxcommon.DebugBuild {
-		require.Panics(t, exhaust, "an adopted transaction past its budget is as fatal as any other")
-		return
-	}
-	exhaust()
-	require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
-		"an adopted transaction past its budget must not be re-admitted")
-	require.Zero(t, q.InFlight())
+	// Reported, and at a level that does not read as a gateway bug: only one of
+	// the causes is, and nothing here can tell which.
+	line := logs.find(t, "[MVCC-UNTRACKED]")
+	require.Equal(t, zapcore.WarnLevel, line.level)
+	require.Contains(t, line.msg, tx.Hash().Hex())
+
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"and nothing is scheduled for it")
+	require.Nil(t, q.IsPending(tx.Hash()))
+	require.Zero(t, e.calls(), "nothing is executed for it")
 }
 
-// A conflict whose raw bytes will not decode cannot be retried at all: there is
-// nothing to execute. A committed block should never carry one, so a debug build
-// surfaces it; a release build drops it and stays up.
-func TestDepGraphQueue_UndecodableUntrackedConflictIsDropped(t *testing.T) {
-	q, _ := newDepQueue(t)
+// The replay hazard, which is why the adoption path is gone. A gateway started
+// against an existing chain with an empty block store resumes at block 0 and
+// replays the whole ledger, so every historical conflict arrives untracked. Each
+// one must be reported and dropped: re-executing them submitted transactions
+// nobody asked for, and one whose sender never reused that nonce could still
+// commit.
+func TestDepGraphQueue_ReplayedConflictsScheduleNothing(t *testing.T) {
+	q, e := newDepQueue(t)
+
+	historical := []*types.Transaction{txWithNonce(1), txWithNonce(2), txWithNonce(3)}
+	for _, tx := range historical {
+		e.touches(tx, "balance")
+		require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, tx)))
+	}
+
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"replaying history must not schedule anything")
+	require.Zero(t, q.InFlight())
+	require.Zero(t, e.calls(), "and must not re-execute a single historical transaction")
+	for _, tx := range historical {
+		require.Nil(t, q.IsPending(tx.Hash()))
+	}
+}
+
+// A conflict whose raw bytes will not decode is no different: it is final too,
+// and reported with an unknown nonce rather than treated as a fault. It used to
+// debug-panic, because without the bytes there was nothing to re-execute — a
+// problem that only existed while the queue tried to re-execute it at all.
+func TestDepGraphQueue_UndecodableUntrackedConflictIsFinal(t *testing.T) {
+	q, e := newDepQueue(t)
 	b := mvccConflictBlock(txWithNonce(99)) // blockWith leaves RawTx empty
 
-	if fxcommon.DebugBuild {
-		require.Panics(t, func() { _ = q.Handle(context.Background(), b) },
-			"a debug build surfaces a conflict it cannot reconstruct")
-	} else {
-		require.NoError(t, q.Handle(context.Background(), b))
-	}
+	require.NoError(t, q.Handle(context.Background(), b), "a conflict it cannot decode is not a fault")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
 	require.Zero(t, q.InFlight())
+	require.Zero(t, e.calls())
 }
 
 // A committed transaction with nothing tracking it is just old news: it was
@@ -1027,13 +1085,10 @@ func TestDepGraphQueue_UntrackedCommitIsIgnored(t *testing.T) {
 	require.Zero(t, q.InFlight())
 }
 
-// Complete and Handle read an untracked hash differently, and must keep doing
-// so. In a committed block it means the entry was lost across a restart, which
-// is worth adopting; from Complete it means a submission failed for a
-// transaction that was already finished, which is worth nothing. Routing
-// Complete through the adoption path would have it resurrect transactions that
-// never reached the orderer.
-func TestDepGraphQueue_CompleteNeverAdopts(t *testing.T) {
+// Complete accepts an untracked hash and must do nothing with it: it means a
+// submission failed for a transaction that was already finished. It creates no
+// tracking, schedules no work, and executes nothing.
+func TestDepGraphQueue_CompleteNeverSchedules(t *testing.T) {
 	e := newKeyedEndorser(t)
 	q := NewDepGraphQueue(nil)
 	q.Bind(e)
@@ -1049,57 +1104,366 @@ func TestDepGraphQueue_CompleteNeverAdopts(t *testing.T) {
 	require.Zero(t, e.calls(), "Complete must not cause an endorsement")
 }
 
-// An adopted transaction enters the manager as a new node, unlike a tracked
-// retry, so it has to be serialised against whatever currently holds its keys.
-// Post-restart that matters: the live transaction holding the key is exactly
-// what the adopted one conflicted with.
-func TestDepGraphQueue_AdoptedConflictWaitsForTheKeyHolder(t *testing.T) {
+// An untracked conflict holds no graph node, so it cannot strand anything behind
+// it: a live transaction on the same key keeps running to its own conclusion,
+// unaffected by the conflict report.
+func TestDepGraphQueue_UntrackedConflictStrandsNothing(t *testing.T) {
 	q, e := newDepQueue(t)
 	live, lost := txWithNonce(1), txWithNonce(2)
 	e.touches(live, "balance")
 	e.touches(lost, "balance")
 
 	// live is in flight and holding "balance".
-	q.Enqueue(live)
+	require.NoError(t, q.Enqueue(live))
 	requireReady(t, q, 1)
 	_, ok := q.Dequeue()
 	require.True(t, ok)
 
-	// lost arrives as an untracked conflict (post-restart) on the same key.
+	// lost arrives as an untracked conflict on the same key, and is dropped.
 	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, lost)))
+	require.Nil(t, q.IsPending(lost.Hash()))
 
-	// Must NOT be served while live still holds the key.
-	require.Never(t, func() bool { return readyCount(q) > 0 }, 400*time.Millisecond, 10*time.Millisecond,
-		"adopted tx must wait for the live tx holding the same key")
-	// Once live commits, the adopted one runs.
+	// live is untouched by it and completes normally, releasing its own node.
 	require.NoError(t, q.Handle(context.Background(), fabricCommittedBlock(live)))
+	require.Zero(t, q.InFlight())
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"nothing was queued behind the dropped conflict")
+}
+
+// oneBlock concatenates the given blocks' transactions into a single block, which
+// is how a block carrying more than one attempt of one transaction is built.
+func oneBlock(bs ...*domain.Block) *domain.Block {
+	out := &domain.Block{BlockNumber: 7}
+	for _, b := range bs {
+		out.Transactions = append(out.Transactions, b.Transactions...)
+	}
+	return out
+}
+
+// retriesOf is the budget charged against a tracked transaction, or -1 if it is
+// not tracked.
+func retriesOf(q *DepGraphQueue, hash common.Hash) int {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if t, ok := q.tracked[hash]; ok {
+		return t.retries
+	}
+	return -1
+}
+
+// A block can carry two Fabric attempts of one Ethereum transaction — an
+// ambiguous submit failure untracks one while the client resubmits it, or a
+// second writer sends one — and the committed attempt is the transaction's
+// answer. The conflicted sibling must not be scheduled: its transaction is
+// already decided, and the nonce the retry would spend is spent.
+//
+// Both orders are tested because the fix is in Handle rather than in
+// untrackOrRetry, whose arms cannot tell which of two outcomes is authoritative.
+// Untreated, conflict-first leaves the transaction on the ready list with no
+// entry behind it, and committed-first reports it as an entry the bookkeeping
+// lost and debug-panics.
+func TestDepGraphQueue_DuplicateAttemptsResolveOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(tx *types.Transaction) *domain.Block
+	}{
+		{"conflict first", func(tx *types.Transaction) *domain.Block {
+			return oneBlock(mvccConflictBlockWithRaw(t, tx), fabricCommittedBlock(tx))
+		}},
+		{"committed first", func(tx *types.Transaction) *domain.Block {
+			return oneBlock(fabricCommittedBlock(tx), mvccConflictBlockWithRaw(t, tx))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, e := newDepQueue(t)
+			q.GoLive() // past catch-up, where a lost entry is reported rather than ignored
+			tx := txWithNonce(1)
+			e.touches(tx, "balance")
+
+			require.NoError(t, q.Enqueue(tx))
+			requireReady(t, q, 1)
+			_, ok := q.Dequeue()
+			require.True(t, ok)
+			endorsements := e.calls()
+
+			require.NoError(t, q.Handle(context.Background(), tc.block(tx)))
+
+			require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+				"the committed attempt decides the transaction, so nothing may be offered to a worker again")
+			require.Nil(t, q.IsPending(tx.Hash()), "and it is untracked, exactly once")
+			require.Zero(t, q.InFlight())
+			require.Equal(t, endorsements, e.calls(), "nothing is executed for the collapsed attempt")
+		})
+	}
+}
+
+// The node of a transaction resolved twice in one block goes back to the manager
+// once, so whatever queued behind its keys is released once and is not left
+// waiting.
+func TestDepGraphQueue_DuplicateAttemptsReleaseDependentsOnce(t *testing.T) {
+	q, e := newDepQueue(t)
+	q.GoLive()
+	first, second := txWithNonce(1), txWithNonce(2)
+	e.touches(first, "balance")
+	e.touches(second, "balance")
+
+	require.NoError(t, q.Enqueue(first))
+	requireReady(t, q, 1)
+	_, ok := q.Dequeue()
+	require.True(t, ok)
+	require.NoError(t, q.Enqueue(second))
+	requireReady(t, q, 0) // held behind first's key
+
+	block := oneBlock(mvccConflictBlockWithRaw(t, first), fabricCommittedBlock(first))
+	require.NoError(t, q.Handle(context.Background(), block))
+
 	requireReady(t, q, 1)
 	got, ok := q.Dequeue()
 	require.True(t, ok)
-	require.Equal(t, lost.Hash(), got.Hash())
+	require.Equal(t, second.Hash(), got.Hash(), "the dependent goes, and it is the only thing that does")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
 }
 
-// The retry path hits the same full-channel condition Enqueue does, so it gets
-// the same treatment. The consequence is worse here — Enqueue can report
-// ErrQueueFull to a caller that will retry, while an adopted transaction has no
-// caller left — so a debug build surfaces it rather than losing it quietly.
-func TestDepGraphQueue_FullChannelOnAdoptDebugPanics(t *testing.T) {
-	q := NewDepGraphQueue(nil)
+// Two conflicted attempts of one transaction in one block are one conflict: the
+// transaction is re-executed once and charged once. Charging twice would spend a
+// budget of one entirely on this block and reach giveUp, which drops the
+// transaction and debug-panics; appending twice would put two live attempts of it
+// on the ready list, the state attribution exists to prevent.
+func TestDepGraphQueue_RepeatedConflictsAreOneConflict(t *testing.T) {
+	e := newKeyedEndorser(t)
+	q := NewDepGraphQueue(&config.DepGraphQueue{MaxMVCCRetries: 1})
+	q.Bind(e)
 	t.Cleanup(q.Close)
-	// Never bound, so nothing drains admitted; fill it to the brim.
-	for i := range defaultChanSize {
-		require.NoError(t, q.Enqueue(txWithNonce(uint64(i))))
+	q.GoLive()
+
+	tx := txWithNonce(1)
+	e.touches(tx, "balance")
+
+	require.NoError(t, q.Enqueue(tx))
+	requireReady(t, q, 1)
+	_, ok := q.Dequeue()
+	require.True(t, ok)
+
+	block := oneBlock(mvccConflictBlockWithRaw(t, tx), mvccConflictBlockWithRaw(t, tx))
+	require.NoError(t, q.Handle(context.Background(), block))
+
+	requireReady(t, q, 1)
+	require.Never(t, func() bool { return readyCount(q) > 1 }, 300*time.Millisecond, 10*time.Millisecond,
+		"one transaction appears on the ready list once, however many attempts of it the block carried")
+	require.NotNil(t, q.IsPending(tx.Hash()), "it is still the queue's, awaiting the retry")
+	require.Equal(t, 1, retriesOf(q, tx.Hash()), "one conflict, one attempt spent")
+}
+
+// A conflict for a transaction this queue has not started belongs to an earlier
+// attempt, and this entry's own attempt is still to come, so nothing further is
+// scheduled. Reached the way a resubmission reaches it: the client resubmits a
+// transaction whose earlier attempt is still unresolved, so the entry is fresh
+// and has no node while the conflict belongs to that earlier attempt. The fresh
+// attempt must be left to land, and must not be submitted a second time.
+func TestDepGraphQueue_ConflictForResubmittedUnstartedTxSchedulesNothing(t *testing.T) {
+	q, e := newDepQueue(t)
+	blocker, resubmitted := txWithNonce(1), txWithNonce(2)
+	e.touches(blocker, "balance")
+	e.touches(resubmitted, "balance")
+
+	// blocker holds the key, so the resubmitted tx is tracked but never started.
+	require.NoError(t, q.Enqueue(blocker))
+	requireReady(t, q, 1)
+	require.Equal(t, blocker.Hash(), dequeueHash(t, q))
+	require.NoError(t, q.Enqueue(resubmitted))
+	require.NotNil(t, q.IsPending(resubmitted.Hash()))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"the resubmitted tx waits on the key blocker holds")
+
+	// The earlier attempt's conflict arrives now.
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, resubmitted)),
+		"a conflict for a transaction still awaiting release must not be fatal")
+	require.NotNil(t, q.IsPending(resubmitted.Hash()), "the fresh attempt keeps its entry")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"the conflict must not schedule it ahead of the key it is waiting on")
+
+	// Once the key frees up it runs, exactly once.
+	require.NoError(t, q.Handle(context.Background(), fabricCommittedBlock(blocker)))
+	requireReady(t, q, 1)
+	require.Equal(t, resubmitted.Hash(), dequeueHash(t, q))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"it must not be offered a second time")
+}
+
+// A conflict for a resubmitted transaction that has been started but not yet
+// dequeued belongs to the attempt that preceded it: nothing has taken the fresh
+// one, so no committed block can be reporting on it. It must not be scheduled a
+// second time.
+func TestDepGraphQueue_ConflictForStartedResubmissionSchedulesNothing(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
+
+	// First attempt: started, dequeued for submission, then the submit fails.
+	require.NoError(t, q.Enqueue(a))
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	q.Complete(a.Hash())
+
+	// The wallet resends the same tx; the fresh attempt is started but not dequeued.
+	require.Eventually(t, func() bool { return q.Enqueue(a) == nil }, 2*time.Second, 10*time.Millisecond)
+	requireReady(t, q, 1)
+
+	// The first attempt reached the orderer after all and comes back conflicted.
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockWithRaw(t, a)))
+	require.NotNil(t, q.IsPending(a.Hash()), "the fresh attempt keeps its entry")
+	require.Never(t, func() bool { return readyCount(q) > 1 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a stale conflict must not put a second copy on the ready list")
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"it must not be offered a second time")
+}
+
+// Both attempts have been submitted, so nothing about the entry's position in the
+// pipeline tells them apart -- not the node, not whether a worker has taken it.
+// Only the attempt id does. The conflict belongs to the attempt Complete
+// abandoned, so the live one must not be scheduled a second time.
+func TestDepGraphQueue_ConflictFromAnAbandonedAttemptSchedulesNothing(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
+
+	// First attempt: dequeued and submitted, then the submit fails ambiguously and
+	// Complete untracks it -- while an orderer is holding the envelope after all.
+	require.NoError(t, q.Enqueue(a))
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	q.RecordAttempt(a.Hash(), "attempt-1")
+	q.Complete(a.Hash())
+
+	// The wallet resends it, and the fresh entry is dequeued and submitted in turn.
+	require.Eventually(t, func() bool { return q.Enqueue(a) == nil }, 2*time.Second, 10*time.Millisecond)
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	q.RecordAttempt(a.Hash(), "attempt-2")
+
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockForAttempt("attempt-1", a)))
+
+	require.NotNil(t, q.IsPending(a.Hash()), "the live attempt keeps its entry")
+	require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a conflict from an abandoned attempt must not reschedule the live one")
+}
+
+// The counterpart, so the gate cannot pass by refusing everything: a conflict
+// carrying the id of the attempt this entry really submitted is its own, and is
+// retried exactly as before.
+func TestDepGraphQueue_ConflictFromTheSubmittedAttemptIsRetried(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
+
+	require.NoError(t, q.Enqueue(a))
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	q.RecordAttempt(a.Hash(), "attempt-1")
+
+	require.NoError(t, q.Handle(context.Background(), mvccConflictBlockForAttempt("attempt-1", a)))
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+}
+
+// retry forgets the identity of the attempt that conflicted, so the same block
+// arriving twice cannot earn the transaction a second retry. Orderer.Broadcast can
+// resend an envelope after a failed Send, so a redelivery is not hypothetical.
+func TestDepGraphQueue_RedeliveredConflictAfterARetrySchedulesNothing(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
+
+	require.NoError(t, q.Enqueue(a))
+	requireReady(t, q, 1)
+	require.Equal(t, a.Hash(), dequeueHash(t, q))
+	q.RecordAttempt(a.Hash(), "attempt-1")
+
+	blk := mvccConflictBlockForAttempt("attempt-1", a)
+	require.NoError(t, q.Handle(context.Background(), blk))
+	requireReady(t, q, 1) // retried once, and the budget would allow another
+
+	// The very same block again. The attempt it names is finished and forgotten,
+	// so there is nothing for it to be attributed to.
+	require.NoError(t, q.Handle(context.Background(), blk))
+	require.Never(t, func() bool { return readyCount(q) > 1 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a redelivered conflict must not schedule a second copy")
+}
+
+// A block that names no attempt for a transaction cannot have come from either
+// delivery path, so it means something upstream is broken rather than that a
+// transaction went badly. A debug build stops on it whatever the transaction's
+// outcome was, and whether or not the queue has an attempt to compare against; a
+// release build carries on as it did before attribution existed.
+//
+// Only once the queue is live, which is why GoLive is called here: catch-up
+// blocks carry ids this process never minted, so they are not its to vouch for.
+func TestDepGraphQueue_BlockWithoutAnAttemptIDIsFatalInDebug(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(*types.Transaction) *domain.Block
+	}{
+		{name: "conflicted", block: func(tx *types.Transaction) *domain.Block { return mvccConflictBlock(tx) }},
+		{name: "committed", block: func(tx *types.Transaction) *domain.Block { return fabricCommittedBlock(tx) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, _ := newDepQueue(t)
+			q.GoLive()
+			a := txWithNonce(1)
+			require.NoError(t, q.Enqueue(a))
+			requireReady(t, q, 1)
+			require.Equal(t, a.Hash(), dequeueHash(t, q))
+
+			blk := tc.block(a)
+			blk.Transactions[0].FabricTxID = ""
+
+			handle := func() { _ = q.Handle(context.Background(), blk) }
+			if fxcommon.DebugBuild {
+				require.Panics(t, handle, "a debug build stops on a block that names no attempt")
+				return
+			}
+			require.NotPanics(t, handle)
+		})
 	}
+}
 
-	// An untracked conflict would be adopted, but there is no room to admit it.
-	lost := txWithNonce(uint64(defaultChanSize) + 1)
-	block := mvccConflictBlockWithRaw(t, lost)
+// The same block before the queue is live is routine: those transactions predate
+// this process, so there is no attempt of its own to attribute them to.
+func TestDepGraphQueue_BlockWithoutAnAttemptIDIsIgnoredDuringCatchUp(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
 
+	blk := mvccConflictBlock(a)
+	blk.Transactions[0].FabricTxID = ""
+
+	require.NotPanics(t, func() { _ = q.Handle(context.Background(), blk) },
+		"catching up on a block that names no attempt must not be fatal")
+}
+
+// An attempt handed to the submitter always has an id, because the endorsement it
+// was built from always carries a proposal. Recording nothing would leave the
+// entry looking as though it had submitted nothing, so a debug build stops.
+func TestDepGraphQueue_RecordingAnUnnamedAttemptIsFatalInDebug(t *testing.T) {
+	q, _ := newDepQueue(t)
+	a := txWithNonce(1)
+	require.NoError(t, q.Enqueue(a))
+
+	record := func() { q.RecordAttempt(a.Hash(), "") }
 	if fxcommon.DebugBuild {
-		require.Panics(t, func() { _ = q.Handle(context.Background(), block) },
-			"a debug build panics when a retry cannot be admitted")
-	} else {
-		require.NoError(t, q.Handle(context.Background(), block))
+		require.Panics(t, record, "a debug build stops on an attempt with no id")
+		return
 	}
-	require.Nil(t, q.IsPending(lost.Hash()), "a dropped retry must not stay tracked")
+	require.NotPanics(t, record)
+}
+
+// The same invariant asserted at the point of use: a conflict with no attempt id
+// cannot be attributed, so staleConflict stops rather than guessing. Handle
+// normally stops first, which is why this exercises the predicate directly.
+func TestDepGraphQueue_AttributingAnUnnamedConflictIsFatalInDebug(t *testing.T) {
+	entry := &trackedTx{tx: txWithNonce(1), attemptID: "attempt-1", dequeued: true}
+
+	attribute := func() { _ = entry.staleConflict("") }
+	if fxcommon.DebugBuild {
+		require.Panics(t, attribute, "a debug build stops on a conflict that names no attempt")
+		return
+	}
+	require.NotPanics(t, attribute)
+	require.False(t, entry.staleConflict(""), "a release build falls back to pre-attribution behaviour")
 }

@@ -12,6 +12,7 @@ import (
 	sdk "github.com/hyperledger/fabric-x-sdk"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/blocks/fabricx"
+	"github.com/hyperledger/fabric-x-sdk/state"
 )
 
 // update (test only) atomically applies a batch of updates to the store, deriving the
@@ -62,13 +63,6 @@ func TestRevertibleLightKVS_RevertToBlock(t *testing.T) {
 		t.Fatalf("Update block 2 failed: %v", err)
 	}
 
-	// Captured before the revert: key2's version has to survive it, so that a
-	// later write to the same key carries on climbing instead of restarting.
-	preRevert, err := kvs.Get("ns1", "key2")
-	if err != nil || preRevert == nil {
-		t.Fatalf("Get key2 before revert: rec=%+v err=%v", preRevert, err)
-	}
-
 	if err := kvs.RevertToBlock(1); err != nil {
 		t.Fatalf("RevertToBlock(1) failed: %v", err)
 	}
@@ -87,99 +81,99 @@ func TestRevertibleLightKVS_RevertToBlock(t *testing.T) {
 	}
 	defer reader.Close()
 
-	// key1 should read back its block-1 value.
+	// key1 reads back its block-1 value and version: the network rewinds its
+	// world state with the store, so the old version is the one it validates.
 	record1, err := reader.Get("ns1", "key1")
 	if err != nil {
 		t.Fatalf("Get key1 failed: %v", err)
 	}
 	if record1 == nil || string(record1.Value) != "v1" {
 		t.Errorf("expected key1 = 'v1' after revert, got %+v", record1)
+	} else if record1.Version != 0 {
+		t.Errorf("key1 version = %d after revert, want its block-1 version 0", record1.Version)
 	}
 
-	// key2 was created after the revert target; it must not read back as "vB".
+	// key2 was created after the revert target, so it is gone.
 	record2, err := reader.Get("ns1", "key2")
 	if err != nil {
 		t.Fatalf("Get key2 failed: %v", err)
 	}
-	if record2 != nil && string(record2.Value) == "vB" {
-		t.Errorf("key2 should not retain its post-revert value, got %+v", record2)
-	}
-	// Reverted away with no live value, but not as a tombstone: a tombstone is
-	// the "no record" case to blocks.MVCCValidator, which then demands a nil
-	// read-set version that getStateFromStore does not produce under monotonic
-	// versions. See TestRevertibleLightKVS_RevertedKeyValidatesUnderFabricX.
 	if record2 != nil {
-		if len(record2.Value) != 0 {
-			t.Errorf("key2 should read back empty after revert, got %q", record2.Value)
-		}
-		if record2.IsDelete {
-			t.Error("key2 must not read back as a tombstone after revert: MVCC validation reads one as an absent key")
-		}
-		if record2.Version != preRevert.Version {
-			t.Errorf("key2 version = %d after revert, want %d: the counter must survive the revert",
-				record2.Version, preRevert.Version)
-		}
+		t.Errorf("key2 should be absent after revert, got %+v", record2)
 	}
 }
 
-// TestRevertibleLightKVS_RevertedKeyValidatesUnderFabricX pins the cross-module
-// agreement that broke the Hardhat suite: after an evm_revert, a transaction that
-// reads a key created after the snapshot must still validate.
+// TestRevertibleLightKVS_RevertedReadsValidateUnderFabricX pins the agreement
+// evm_revert depends on: the testnode rewinds this store and fabrictest's world
+// state (a state.RevertibleDB) to the same block, and a transaction simulated
+// afterwards must validate against that world state.
 //
-// The testnode hands this very store to fabrictest as the validator's
-// RecordGetter (see gateway/app/testnode.go), so both halves of the MVCC rule
-// read the same record. This test stands in for that arrangement: it builds the
-// read the way getStateFromStore does under monotonic versions -- version always
-// attached -- and asserts the validator accepts it. When the revert synthesized a
-// tombstone instead, the validator folded it into its "no record" case, the read
-// conflicted on every attempt, and the gateway gave up and panicked on the
-// synchronizer goroutine.
-func TestRevertibleLightKVS_RevertedKeyValidatesUnderFabricX(t *testing.T) {
+// It reads a key that existed at the revert target but was overwritten after it,
+// and a key first written after it, building each read the way getStateFromStore
+// does under monotonic versions.
+func TestRevertibleLightKVS_RevertedReadsValidateUnderFabricX(t *testing.T) {
 	kvs := NewRevertibleLightKVS(NewLightKVS(4))
+	ledger, err := state.NewRevertibleDB("ch", ":memory:")
+	if err != nil {
+		t.Fatalf("NewRevertibleDB: %v", err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
 	ctx := t.Context()
 
-	// Block 1 is the snapshot Hardhat's loadFixture comes back to; block 2 then
-	// creates a key that the revert has to undo.
-	if err := kvs.Handle(ctx, mkBlock(1, 0, "tx1", true, "ns1",
-		blocks.KVWrite{Key: "kept", Value: []byte("v1")})); err != nil {
-		t.Fatalf("Handle block 1: %v", err)
-	}
-	if err := kvs.Handle(ctx, mkBlock(2, 0, "tx2", true, "ns1",
-		blocks.KVWrite{Key: "fresh", Value: []byte("vB")})); err != nil {
-		t.Fatalf("Handle block 2: %v", err)
+	// Block 1 is the snapshot Hardhat's loadFixture comes back to; block 2
+	// overwrites one key and creates another.
+	for _, b := range []blocks.Block{
+		mkBlock(1, 0, "tx1", true, "ns1", blocks.KVWrite{Key: "kept", Value: []byte("v1")}),
+		mkBlock(2, 0, "tx2", true, "ns1",
+			blocks.KVWrite{Key: "kept", Value: []byte("v2")},
+			blocks.KVWrite{Key: "fresh", Value: []byte("vB")}),
+	} {
+		if err := kvs.Handle(ctx, b); err != nil {
+			t.Fatalf("store: Handle block %d: %v", b.Number, err)
+		}
+		if err := ledger.Handle(ctx, b); err != nil {
+			t.Fatalf("ledger: Handle block %d: %v", b.Number, err)
+		}
 	}
 	if err := kvs.RevertToBlock(1); err != nil {
-		t.Fatalf("RevertToBlock(1): %v", err)
+		t.Fatalf("store: RevertToBlock(1): %v", err)
+	}
+	if err := ledger.RevertToBlock(1); err != nil {
+		t.Fatalf("ledger: RevertToBlock(1): %v", err)
 	}
 
-	rec, err := kvs.Get("ns1", "fresh")
-	if err != nil {
-		t.Fatalf("Get fresh: %v", err)
+	// Exactly what getStateFromStore journals for these reads under Fabric-X:
+	// the record's version when there is one, nil when the key is absent.
+	var reads []blocks.KVRead
+	for _, key := range []string{"kept", "fresh"} {
+		rec, err := kvs.Get("ns1", key)
+		if err != nil {
+			t.Fatalf("Get %s: %v", key, err)
+		}
+		read := blocks.KVRead{Key: key}
+		if rec != nil {
+			read.Version = &blocks.Version{BlockNum: rec.Version}
+		}
+		reads = append(reads, read)
 	}
-	if rec == nil {
-		t.Fatal("reverted key dropped from the store: it must stay readable so its version keeps climbing")
-	}
-
-	// Exactly what getStateFromStore journals for this read under Fabric-X.
-	read := blocks.KVRead{Key: "fresh", Version: &blocks.Version{BlockNum: rec.Version}}
 	block := blocks.Block{
-		Number: 3,
+		Number: 2,
 		Transactions: []blocks.Transaction{{
-			ID:     "tx3",
+			ID:     "tx2-after-revert",
 			Number: 0,
 			NsRWS: []blocks.NsReadWriteSet{{
 				Namespace: "ns1",
-				RWS:       blocks.ReadWriteSet{Reads: []blocks.KVRead{read}},
+				RWS:       blocks.ReadWriteSet{Reads: reads},
 			}},
 		}},
 	}
 
-	if _, err := fabricx.NewMVCCValidator(kvs, sdk.NoOpLogger{}).Validate(&block); err != nil {
+	if _, err := fabricx.NewMVCCValidator(ledger, sdk.NoOpLogger{}).Validate(&block); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	if got := block.Transactions[0].Status; got != blocks.StatusCommitted {
-		t.Errorf("read of a reverted key: status = %v (%q), want %v",
-			got, block.Transactions[0].Reason, blocks.StatusCommitted)
+		t.Errorf("reads after revert: status = %v (%q), want %v; reads %+v",
+			got, block.Transactions[0].Reason, blocks.StatusCommitted, reads)
 	}
 }
 
@@ -461,12 +455,11 @@ func TestRevertibleLightKVS_RevertAfterForgetThenContinue(t *testing.T) {
 // TestRevertibleLightKVS_RevertToBlock_DuplicateBlockNumber pins which snapshot
 // wins when several carry the same block number.
 //
-// The testnode reaches this on every startup: FundTestAccounts seeds balances
-// through the normal Handle path but numbers the write with the *current*
-// height rather than advancing it, so block 0 ends up in history twice — empty,
-// then funded. History is oldest-first, so resolving a revert by first match
-// returns the state from before the funding and every test account reads back
-// at zero.
+// The testnode used to reach this on every startup: its account funding was
+// handed to Handle with the *current* height rather than an advanced one, so
+// block 0 ended up in history twice — empty, then funded. History is
+// oldest-first, so resolving a revert by first match returned the state from
+// before the funding and every test account read back at zero.
 func TestRevertibleLightKVS_RevertToBlock_DuplicateBlockNumber(t *testing.T) {
 	kvs := NewRevertibleLightKVS(NewLightKVS(4))
 
