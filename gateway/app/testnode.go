@@ -75,10 +75,9 @@ func NewTestNode(ctx context.Context, tcfg TestNodeConfig) (*App, error) {
 		return nil, fmt.Errorf("failed to create endorser: %w", err)
 	}
 
-	// endorserKVS makes fabrictest's MVCC validation read the same DB the endorser
-	// reads. It validates against the latest committed state, which is what a KVS's
-	// blocks.RecordGetter Get returns.
-	nw, err := fabrictest.Start(ctx, testNodeNamespace, protocol, fabrictest.Config{}, endorserKVS)
+	// fabrictest keeps its own world state and validates MVCC against it, like a
+	// real committer; Revert rewinds that state along with the ledger.
+	nw, err := fabrictest.Start(ctx, protocol, fabrictest.Config{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to start in-process network: %w", err)
 	}
@@ -119,7 +118,7 @@ func NewTestNode(ctx context.Context, tcfg TestNodeConfig) (*App, error) {
 		kvs:          endorserKVS,
 		builders:     []endorsement.Builder{endorserBuilder},
 		accountsPath: tcfg.TestAccountsPath,
-		cutter:       nw,
+		network:      nw,
 	}
 	application, err := buildApp(ctx, cfg, signer, logger, endorser, nil, test, endorserKVS)
 	if err != nil {

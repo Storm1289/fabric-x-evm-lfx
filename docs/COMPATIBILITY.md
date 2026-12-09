@@ -20,9 +20,11 @@ to all peers, which validate the read-write sets and commit or reject the transa
 
 Key consequence: if another transaction modifies the same state keys between the endorsement
 simulation and the commit (an **MVCC conflict**), Fabric rejects the transaction at commit time.
-The transaction is still included in the committed block with a non-zero validation code; the
-extractor stores it with `ethStatus=0`. A receipt with `status=0` is therefore available — the
-transaction does appear on-chain, but with a failure status and no state changes applied.
+The ledger records the transaction with a non-zero validation code, but applies none of its state
+changes and does not consume its nonce. The gateway therefore stores no row and publishes no
+receipt: `eth_getTransactionByHash` answers `null`, as it would for a transaction that never
+reached a block, and the client resubmits the same nonce. See Transaction lifecycle and finality
+for why a `status=0` receipt cannot describe this.
 
 ---
 
@@ -114,10 +116,26 @@ client — return a hash, poll for a receipt. The execute-order-commit differenc
 
 - **MVCC conflicts are a failure mode with no Ethereum equivalent**: a transaction that endorses
  successfully can still fail at commit time if another transaction modified the same state keys in
- between. It is committed with a non-zero Fabric validation code and `status=0`, and none of its
- EVM state changes — including the nonce increment — are applied. At the receipt level this is
- **indistinguishable** from an ordinary EVM revert (both are `status=0`), so a client cannot tell
- a revert from a lost MVCC race; only the internal Fabric validation code separates them.
+ between. The ledger records the transaction with a non-zero Fabric validation code, but applies
+ none of its EVM state changes — **including the nonce increment**.
+
+ That last point is why no receipt is published for it, or for any other rejection. In Ethereum a
+ transaction is in a block if and only if its nonce was spent: nonce agreement is a condition of
+ inclusion, and the nonce is incremented before execution whether the transaction then succeeds,
+ reverts or runs out of gas. A `status=0` receipt therefore *asserts* that the nonce is gone. For a
+ rejected transaction that assertion is false, and a client acting on it correctly — by advancing
+ to the next nonce and never resubmitting this one — would park behind a gap that nothing can fill.
+
+ So a rejection is mapped onto the only Ethereum-shaped state that fits: the transaction is not
+ stored, and both `eth_getTransactionByHash` and `eth_getTransactionReceipt` answer `null`, exactly
+ as go-ethereum answers for a transaction that never reached a block. The client recovers the way it
+ recovers from a transaction dropped by a mempool — by resubmitting the same nonce, which is still
+ its next one. A retriable MVCC conflict additionally answers *pending* rather than `null` while an
+ attempt is genuinely still in flight, flipping to `null` once the retry budget is spent.
+
+ The trade-off is that the gateway can tell a client *that* nothing happened but not *why*: there is
+ no standard shape for "the ledger refused this". The reason is in the gateway log, under
+ `[REJECTED]`, with the committer's own code.
 
 - **Limited mempool**: submitted transactions are briefly queued before endorsement, but this is
  not a full Ethereum mempool — transaction replacement/cancellation is unsupported and nonce gaps
@@ -188,7 +206,9 @@ from the same address will therefore:
 1. Both read the same committed nonce `N`.
 2. Both generate a read-write set that writes `nonce = N+1`.
 3. Both be endorsed successfully.
-4. At commit time, one will hit an MVCC conflict on the nonce key and be committed with `status=0`.
+4. At commit time, one will hit an MVCC conflict on the nonce key. It is retried rather than
+ reported, and gets no receipt either way — `eth_getTransactionByHash` answers *pending* while an
+ attempt is in flight and `null` if the retry budget runs out.
 
 Wallets that track a "pending nonce" (MetaMask, ethers.js `Signer.sendTransaction`) by consulting
 `eth_getTransactionCount` with the `"pending"` tag will see the committed nonce, not the pending
@@ -414,12 +434,14 @@ the all-zero empty bloom (`0x` + 512 hex zeros). Clients that pre-filter logs by
 will get no matches and must rely on `eth_getLogs` instead.
 
 **`transactionIndex` may be sparse**: it is the transaction's position within the Fabric block,
-which also counts other namespaces' and non-EVM transactions, so it is not a dense index into the
-block's `transactions` array. See Block representation for the detail.
+which also counts other namespaces' and non-EVM transactions, as well as transactions the ledger
+refused and the gateway therefore did not store, so it is not a dense index into the block's
+`transactions` array. See Block representation for the detail.
 
-**`status=0` is overloaded**: a `status=0` receipt may mean an ordinary EVM revert *or* a Fabric
-MVCC conflict — the two are indistinguishable at this level (see Transaction lifecycle and
-finality).
+**`status=0` means the transaction ran and failed**, as in Ethereum: an EVM revert or an execution
+failure such as out-of-gas. It is never used for a transaction the ledger refused, because a
+rejection consumed no nonce and a `status=0` receipt asserts that it did — such a transaction is not
+stored at all and answers `null` instead (see Transaction lifecycle and finality).
 
 **Reverted transactions emit no events**: when a transaction reverts — including a transfer blocked by a compliance contract such as ERC-1404 — no events are emitted and the on-chain log for that transaction is empty. This is consistent with other EVM based systems.
 
@@ -475,6 +497,7 @@ receive standard Ethereum codes.
 | Malformed input (bad hex, unparseable raw tx, invalid call args) | `-32602` Invalid params | |
 | Validation rejection (nonce, intrinsic gas, funds, type, sender, EIP-3860, unprotected) | `-32003` Transaction rejected | |
 | `eth_call` revert | `-32000` Execution reverted | `data` carries the raw revert payload (hex) |
+| State at a block the endorser doesn't hold (`eth_call`, `eth_estimateGas`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`) | `-32000` | `"historical state is not available: <detail>"` |
 | Backend lookup / endorser / orderer failure | `-32603` Internal error | |
 
 For a reverted `eth_call` the gateway returns:

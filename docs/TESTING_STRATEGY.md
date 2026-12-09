@@ -84,7 +84,7 @@ This is where hand-written Go earns its place, because none of it exists in Ethe
 | Endorsement over gRPC preserves semantics | parity (in-process vs over-wire endorser) | component | `TestGRPCEndorsement_Parity` | — |
 | Independent endorsers produce identical RWS | Fabric's endorsement policy — divergent RWS cannot satisfy it | system | `TestFablo` (whole case table, 2-of-2), `two_of_two_endorsement_policy` | fablo, fabric-x |
 | Endorsers agree on the transaction timestamp | differential | unit | `TestExecute_IdenticalTimestampAcrossEndorsers` | — |
-| KVS backends are interchangeable | parity (`LightKVS` vs `PebbleKVS`) | unit | `endorser/storage/kvs_parity_test.go` | — |
+| KVS backends are interchangeable | parity (`LightKVS` vs SDK `pebble.KVS`) | unit | `endorser/storage/kvs_parity_test.go` | — |
 
 These tests ensure that the whole pipeline works end-to-end, on both Fabric and Fabric-X, with
 identical and deterministic endorsements.
@@ -143,7 +143,7 @@ confidence cheaply, and it is used at several levels:
 
 | Pair                                                    | Where                                 |
 | ------------------------------------------------------- | ------------------------------------- |
-| `LightKVS` ↔ `PebbleKVS` ↔ `VersionedDB`                | `endorser/storage/kvs_parity_test.go` |
+| `LightKVS` ↔ `pebble.KVS` ↔ `VersionedDB`               | `endorser/storage/kvs_parity_test.go` |
 | in-process endorser ↔ endorser over gRPC                | `TestGRPCEndorsement_Parity`          |
 | RWS-replayed trie root ↔ canonical fixture root         | `TestEthereumTests`                   |
 

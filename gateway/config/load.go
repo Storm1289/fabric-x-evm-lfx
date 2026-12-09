@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/hyperledger/fabric-x-common/common/viperutil"
+	"github.com/Chaguar/common/common/viperutil"
 )
 
 // Load reads a YAML config file and unmarshals it into a Config.

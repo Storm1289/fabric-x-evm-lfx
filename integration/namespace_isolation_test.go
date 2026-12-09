@@ -58,8 +58,7 @@ var nsMatrixBatching = fabrictest.Config{
 }
 
 // namespaces used by the mock backends. fabrictest does not need them declared
-// anywhere: it ignores Start's namespace argument and validates whatever
-// arrives. The real backends need them created on the network first.
+// anywhere: it validates whatever arrives against its own world state. The real backends need them created on the network first.
 const (
 	nsMatrixA = "basic"
 	nsMatrixB = "basic2"

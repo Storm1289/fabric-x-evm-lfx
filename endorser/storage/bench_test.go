@@ -23,6 +23,7 @@ import (
 	"github.com/hyperledger/fabric-x-evm/endorser/storage"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/state"
+	"github.com/hyperledger/fabric-x-sdk/state/pebble"
 )
 
 const (
@@ -81,7 +82,7 @@ func allBackends() []benchBackend {
 			name: "pebble",
 			newKVS: func(b *testing.B) storage.KVS {
 				b.Helper()
-				kvs, err := storage.NewPebbleKVS(b.TempDir(), 128)
+				kvs, err := pebble.Open(b.TempDir(), 128, nil)
 				if err != nil {
 					b.Fatalf("new pebble kvs: %v", err)
 				}

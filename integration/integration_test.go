@@ -213,6 +213,13 @@ func TestFabricX(t *testing.T) {
 		testTwoOfTwoEndorsementGRPC(t)
 	})
 
+	// The same 2-of-2 namespace, endorsed by org1 alone: the committer must
+	// refuse it, which is how a genuinely invalid transaction is produced
+	// against the real network, and the gateway must then store nothing for it.
+	t.Run("under_endorsed_tx_stores_no_receipt", func(t *testing.T) {
+		testUnderEndorsedTxStoresNoReceipt(t)
+	})
+
 	t.Run("hybrid_switches_to_notification", func(t *testing.T) {
 		testHybridSwitchesToNotification(t)
 	})

@@ -140,7 +140,7 @@ func TestEvmAPI_RevertResetsNonces(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			nonces := &recordingNonces{}
-			api := NewEvmAPI(&mockRevertibleKVS{}, store, &txFence{pool: &fakePool{}}, nonces, nil, nil)
+			api := NewEvmAPI(&mockRevertibleKVS{}, store, &txFence{pool: &fakePool{}}, nonces, &fakeCutter{}, nil)
 
 			id, err := api.Snapshot(context.Background())
 			require.NoError(t, err)
@@ -163,8 +163,7 @@ func (r *recordingStore) RevertToBlock(_ context.Context, blockNumber uint64) er
 	return nil
 }
 
-// recordingReverter is a BlockCutter that also implements BlockReverter, as
-// *fabrictest.Network does.
+// recordingReverter is a TestNetwork that records its reverts.
 type recordingReverter struct {
 	fakeCutter
 	onRevert func(blockNumber uint64)
@@ -208,6 +207,27 @@ func TestEvmAPI_RevertKVSFailureLeavesNetwork(t *testing.T) {
 	_, err = api.Revert(context.Background(), id)
 	require.Error(t, err)
 	require.Empty(t, events)
+}
+
+// Without a network to rewind, evm_revert refuses before anything moves: rewinding
+// the endorser state alone would leave it disagreeing with the ledger on every
+// reverted key.
+func TestEvmAPI_RevertWithoutNetworkMovesNothing(t *testing.T) {
+	var events []string
+	record := func(name string) func(uint64) {
+		return func(n uint64) { events = append(events, fmt.Sprintf("%s@%d", name, n)) }
+	}
+	nonces := &recordingNonces{}
+	api := NewEvmAPI(&mockRevertibleKVS{onRevert: record("kvs")}, &recordingStore{onRevert: record("store")},
+		&txFence{pool: &fakePool{}}, nonces, nil, nil)
+
+	id, err := api.Snapshot(context.Background())
+	require.NoError(t, err)
+	ok, err := api.Revert(context.Background(), id)
+	require.Error(t, err)
+	require.False(t, ok)
+	require.Empty(t, events)
+	require.Zero(t, nonces.resets)
 }
 
 // TestEvmAPI_RevertWaitsForInFlightTransaction pins the invariant the txFence
@@ -268,7 +288,7 @@ func TestEvmAPI_RevertWaitsForInFlightTransaction(t *testing.T) {
 	fence := &txFence{pool: pool}
 	kvs := &mockRevertibleKVS{onRevert: func(uint64) { record("revert") }}
 	testAPI := NewTestEthAPI(api.NewEthAPI(backend), backend, testAccountMgr.Addresses, testAccountMgr.PrivateKeys, fence)
-	evmAPI := NewEvmAPI(kvs, &mockRevertibleStore{}, fence, &recordingNonces{}, nil, nil)
+	evmAPI := NewEvmAPI(kvs, &mockRevertibleStore{}, fence, &recordingNonces{}, &fakeCutter{}, nil)
 
 	snapshotID, err := evmAPI.Snapshot(context.Background())
 	if err != nil {
