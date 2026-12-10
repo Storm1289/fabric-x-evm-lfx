@@ -49,3 +49,15 @@ message Log {
 message Logs {
     repeated Log logs = 1;
 }
+
+// BatchExecutionMetadata holds one ExecutionMetadata per Ethereum transaction,
+// in the order of the transaction's args.
+message BatchExecutionMetadata {
+    repeated ExecutionMetadata txs = 1;
+}
+
+// BatchLogs holds the logs of each Ethereum transaction, in the order of the
+// transaction's args; empty for one that did not succeed.
+message BatchLogs {
+    repeated Logs txs = 1;
+}
