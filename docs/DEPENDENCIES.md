@@ -7,8 +7,13 @@ fabric-x-committer, fabric-x-common or fabric-lib-go, since those bring in almos
 all of the flagged modules.
 
 "Binary" means the module is linked into `fxevm` (per `go version -m`). "Tools/tests"
-means it is only used by `go tool` helpers (abigen, cryptogen, configtxgen, fxconfig,
-addlicense, staticcheck) or by tests, and does not ship in the release image.
+means it is only used by `go tool` helpers (abigen, addlicense, staticcheck) or by
+tests, and does not ship in the release image.
+
+`cryptogen`, `configtxgen` and `fxconfig` are *not* in that list: they are installed
+as standalone binaries from the Chaguar tools module at a pinned release (see
+`CHAGUAR_TOOLS_VERSION` in the Makefile), so they build against that module's own
+dependency graph and contribute nothing to ours.
 
 ## Direct dependencies
 
@@ -16,7 +21,6 @@ All direct dependencies are on their latest stable release, except:
 
 | Module | Version | Reason |
 |---|---|---|
-| `github.com/hyperledger/fabric-x-common` | pre-v0.2.9 pseudo-version | v0.2.9+ removed the `committerpb` query/notifier services that `fabric-x-sdk` still uses. Pinned to the minimum `fabric-x-committer` v1.0.5 requires. Move to a tag once `fabric-x-sdk` and a committer release use `SidecarService`. |
 | `github.com/hyperledger/fabric-x-sdk` | pseudo-version | No tagged release contains the APIs we use. |
 
 ## Archived upstream
@@ -41,8 +45,7 @@ All transitive. Grouped by the direct dependency that brings them in.
 | pebble (via go-ethereum and ours) | `cockroachdb/redact`, `cockroachdb/tokenbucket`, `gogo/protobuf`, `kr/pretty`, `kr/text` |
 | fabric-x-committer | `yugabyte/pgx/v5`, `jackc/pgpassfile`, `jackc/pgservicefile`, `cockroachdb/logtags` |
 | fabric-lib-go | `pkg/errors`, `go-logfmt/logfmt`, `go.uber.org/multierr` |
-| fabric-x-common | `go-viper/mapstructure/v2`; tools/tests only: `hyperledger/fabric-amcl` |
-| fabric-x tools (configtxgen, cryptogen) | tools/tests only: `spf13/viper`, `sagikazarmark/locafero`, `subosito/gotenv`, `alecthomas/units` |
+| fabric-x-common | `go-viper/mapstructure/v2` |
 | prometheus/client_golang | `beorn7/perks`, `cespare/xxhash/v2`, `munnerz/goautoneg` |
 | modernc.org/sqlite | `google/uuid`, `remyoudompheng/bigfft`, `modernc.org/mathutil` |
 | urfave/cli (go-ethereum) | `cpuguy83/go-md2man/v2`, `russross/blackfriday/v2`, `xrash/smetrics` |

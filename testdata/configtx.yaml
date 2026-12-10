@@ -186,7 +186,9 @@ Orderer: &OrdererDefaults
   BatchTimeout: 25ms
   BatchSize:
     MaxMessageCount: 3500
-    AbsoluteMaxBytes: 16 MB
+    # Must equal Batching.BatchSize.AbsoluteMaxBytes in shared_config.yaml, or the
+    # Arma nodes reject the bootstrap block.
+    AbsoluteMaxBytes: 10 MB
     PreferredMaxBytes: 4 MB
   MaxChannels: 0
   ConsenterMapping:
@@ -259,7 +261,9 @@ Profiles:
     Orderer:
       <<: *OrdererDefaults
       Arma:
-        Path: /config/crypto/shared_config.binpb
+        # Relative to configtxgen's --configPath, like MSPDir above, so it must
+        # not repeat that prefix.
+        Path: ./crypto/shared_config.binpb
     Consortium: SampleConsortium
     Application:
       <<: *ApplicationDefaults

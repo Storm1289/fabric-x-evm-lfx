@@ -1,37 +1,41 @@
+# Run from the repository root, so paths are relative to it and addresses are the
+# host ports compose.fabric-x.yml publishes.
 logging:
   level: info
 
 msp:
   localMspID: Org1MSP
-  configPath: /msp
+  configPath: testdata/crypto/peerOrganizations/org1.example.com/users/channel_admin@org1.example.com/msp
 
 orderer:
-  address: orderer-party1-router:7050
+  address: 127.0.0.1:7050
   channel: mychannel
   tls:
     enabled: true
-    clientCert: /tls/server.crt
-    clientKey: /tls/server.key
+    clientCert: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.crt
+    clientKey: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.key
     rootCerts:
-      - /orderer-tls-ca.pem  # full stack: orderer CA
-      - /org-tls-ca.pem      # dev: test-committer uses a peer cert
+      # full stack: orderer CA
+      - testdata/crypto/ordererOrganizations/orderer-org-1/msp/tlscacerts/tlsca.orderer-org-1-cert.pem
+      # dev: test-committer uses a peer cert
+      - testdata/crypto/peerOrganizations/org1.example.com/msp/tlscacerts/tlsca.org1.example.com-cert.pem
 
 queries:
-  address: committer-query-service:7001
+  address: 127.0.0.1:7001
   tls:
     enabled: true
-    clientCert: /tls/server.crt
-    clientKey: /tls/server.key
+    clientCert: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.crt
+    clientKey: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.key
     rootCerts:
-      - /org-tls-ca.pem
+      - testdata/crypto/peerOrganizations/org1.example.com/msp/tlscacerts/tlsca.org1.example.com-cert.pem
 
 notifications:
-  address: committer-sidecar:4001
+  address: 127.0.0.1:4001
   tls:
     enabled: true
-    clientCert: /tls/server.crt
-    clientKey: /tls/server.key
+    clientCert: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.crt
+    clientKey: testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls/server.key
     rootCerts:
-      - /org-tls-ca.pem
+      - testdata/crypto/peerOrganizations/org1.example.com/msp/tlscacerts/tlsca.org1.example.com-cert.pem
   connectionTimeout: 10s
   waitingTimeout: 20s

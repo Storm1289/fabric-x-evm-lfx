@@ -36,7 +36,7 @@ General:
       Hash: SHA2
       Security: 256
       FileKeyStore:
-        KeyStore:
+        KeyStore: /node-msp/keystore
   LogSpec: info
 
 FileStore:

@@ -217,8 +217,8 @@ func TestNewApp_Success(t *testing.T) {
 // rather than leaked.
 func TestNewApp_LocalEndorserFailureClosesConns(t *testing.T) {
 	cfg := fullAppConfig(t, "file:"+filepath.Join(t.TempDir(), "gw.db"))
-	// An MSP dir with no keystore/signcerts: SignerFromMSP fails after every
-	// remote has already dialed successfully.
+	// An MSP dir with no keystore/signcerts: signer construction fails after
+	// every remote has already dialed successfully.
 	cfg.Endorser.Identity.MSPDir = t.TempDir()
 
 	_, err := newApp(context.Background(), cfg, nil)

@@ -72,17 +72,29 @@ pre-pull-images:  ## Pre-pull docker images used by the integration tests
 integration-tests: pre-pull-images  ## Fabric (fablo) integration tests, incl. network bring-up
 	@VERBOSE=$(VERBOSE) FABRIC_VERSION=$(FABRIC_VERSION) ./scripts/run_integration_test.sh
 
-# Container images for fabric-x
-TOOLS_IMAGE          ?= ghcr.io/hyperledger/fabric-x-tools:1.0.3
-ORDERER_IMAGE        ?= ghcr.io/hyperledger/fabric-x-orderer:1.0.0
-TEST_COMMITTER_IMAGE ?= docker.io/hyperledger/fabric-x-committer-test-node:1.0.7
+# Container images for fabric-x. The compose files substitute these, so each
+# image is configured here rather than repeated per service.
+ORDERER_IMAGE        ?= ghcr.io/chaguar/orderer:1.0.13
+COMMITTER_IMAGE      ?= ghcr.io/chaguar/committer:1.0.9
+TEST_COMMITTER_IMAGE ?= ghcr.io/chaguar/committer-test-node:1.0.9
+export ORDERER_IMAGE COMMITTER_IMAGE TEST_COMMITTER_IMAGE
+
+# cryptogen, configtxgen and fxconfig come from the Chaguar tools module at a pinned
+# release rather than from `go tool` directives, so the pin names the whole tool and
+# not just a wrapper compiled against our own dependency graph. It also keeps
+# github.com/hyperledger/fabric-x (and the fabric-x-common it drags along) out of
+# go.mod, where fxconfig was its only consumer.
+# Note: the module renamed itself at v1.0.5; up to v1.0.4 it declared the path
+# github.com/hyperledger/fabric-x.
+CHAGUAR_TOOLS_VERSION ?= v1.0.5
+CHAGUAR_TOOLS         := fxconfig configtxgen cryptogen
+CHAGUAR_BINS          ?= $(CURDIR)/bin/chaguar
 
 # Namespace init defaults
 NS          ?= basic
 NS1         ?= real
 NS2         ?= synthetic
 POLICY      ?= AND('Org1MSP.member')
-NETWORK     ?= fabric-x
 
 # Second namespace for the namespace-isolation matrix
 # (integration/namespace_isolation_test.go). It carries the same single-org
@@ -106,18 +118,8 @@ READY_ATTEMPTS ?= 30
 define create-namespace
 @echo "Creating namespace $(1)..."
 @ok=0; delay=1; for attempt in $$(seq 1 $(or $(3),1)); do \
-	if $(DOCKER) run --rm --network $(NETWORK) \
-		--user "$(UID):$(GID)" \
-		--env "FX_NS=$(1)" \
-		--env "FX_POLICY=$(2)" \
-		-v "$(PWD)/testdata/fxconfig.yaml:/config/fxconfig.yaml:ro,Z" \
-		-v "$(PWD)/testdata/crypto/peerOrganizations/org1.example.com/peers/fxconfig.org1.example.com/tls:/tls:ro,Z" \
-		-v "$(PWD)/testdata/crypto/peerOrganizations/org1.example.com/users/channel_admin@org1.example.com/msp:/msp:ro,Z" \
-		-v "$(PWD)/testdata/crypto/peerOrganizations/org1.example.com/msp/tlscacerts/tlsca.org1.example.com-cert.pem:/org-tls-ca.pem:ro,Z" \
-		-v "$(PWD)/testdata/crypto/ordererOrganizations/orderer-org-1/msp/tlscacerts/tlsca.orderer-org-1-cert.pem:/orderer-tls-ca.pem:ro,Z" \
-		$(TOOLS_IMAGE) \
-		sh -c 'fxconfig namespace list --config=/config/fxconfig.yaml 2>/dev/null | grep -q ") $$FX_NS:" || \
-		fxconfig namespace create "$$FX_NS" --policy="$$FX_POLICY" --endorse --submit --wait --config=/config/fxconfig.yaml'; then \
+	if $(CHAGUAR_BINS)/fxconfig namespace list --config=testdata/fxconfig.yaml 2>/dev/null | grep -q ") $(1):" || \
+		$(CHAGUAR_BINS)/fxconfig namespace create "$(1)" --policy="$(2)" --endorse --submit --wait --config=testdata/fxconfig.yaml; then \
 		ok=1; break; \
 	fi; \
 	echo "  namespace $(1): attempt $$attempt failed, retrying in $$delay""s..."; \
@@ -126,14 +128,18 @@ done; \
 [ "$$ok" = 1 ] || { echo "Error: could not create namespace $(1) after $(or $(3),1) attempt(s)"; exit 1; }
 endef
 
+# Run unconditionally rather than guarded by a stamp file: Go's build cache makes a
+# no-op install take about a second, and that buys reinstalling a deleted binary and
+# picking up a changed CHAGUAR_TOOLS_VERSION without any extra bookkeeping.
+.PHONY: install-chaguar-tools
+install-chaguar-tools:  ## Install the pinned Chaguar tools (cryptogen, configtxgen, fxconfig)
+	@env GOBIN=$(CHAGUAR_BINS) go install \
+		$(addprefix github.com/Chaguar/chaguar/tools/,$(addsuffix @$(CHAGUAR_TOOLS_VERSION),$(CHAGUAR_TOOLS)))
+
 .PHONY: init-x
-init-x:  ## Generate fabric-x crypto material (one-time)
+init-x: install-chaguar-tools  ## Generate fabric-x crypto material (one-time)
 	@rm -rf testdata/crypto
-	@$(DOCKER) run --rm \
-		--user "$(UID):$(GID)" \
-		-v "$(PWD)/testdata:/config" \
-		$(TOOLS_IMAGE) \
-		cryptogen generate --config=/config/crypto-config.yaml --output=/config/crypto
+	@$(CHAGUAR_BINS)/cryptogen generate --config=testdata/crypto-config.yaml --output=testdata/crypto
 	@# Routers and assemblers accept client certs from any peer org — concatenate all peer TLS CAs.
 	@cat testdata/crypto/peerOrganizations/org1.example.com/msp/tlscacerts/tlsca.org1.example.com-cert.pem \
 		testdata/crypto/peerOrganizations/org2.example.com/msp/tlscacerts/tlsca.org2.example.com-cert.pem \
@@ -147,13 +153,10 @@ init-x:  ## Generate fabric-x crypto material (one-time)
 		createSharedConfigProto \
 		--sharedConfigYaml=/config/shared_config.yaml \
 		--output=/config/crypto/
-	@$(DOCKER) run --rm \
-		--user "$(UID):$(GID)" \
-		-v "$(PWD)/testdata:/config" \
-		$(TOOLS_IMAGE) \
-		configtxgen --channelID mychannel --profile OrgsChannel \
-		--outputBlock /config/crypto/config-block.pb.bin \
-		--configPath /config
+	@# Paths inside testdata/configtx.yaml are relative to --configPath.
+	@$(CHAGUAR_BINS)/configtxgen --channelID mychannel --profile OrgsChannel \
+		--outputBlock testdata/crypto/config-block.pb.bin \
+		--configPath testdata
 	@# Make crypto files readable by Prometheus (runs as nobody/uid 65534)
 	@find testdata/crypto -type d -exec chmod a+rx {} +
 	@find testdata/crypto -type f -exec chmod a+r {} +
@@ -166,7 +169,7 @@ clean-x:  ## Remove generated fabric-x crypto material
 	@rm -rf testdata/crypto
 
 .PHONY: start-x
-start-x:  ## Start the fabric-x test network (docker)
+start-x: install-chaguar-tools  ## Start the fabric-x test network (docker)
 	@if nc -z localhost 7050 2>/dev/null; then echo "Error: port 7050 is already in use — stop any running Fabric orderer before starting."; exit 1; fi
 	@$(COMPOSE) -f compose.fabric-x.yml up -d
 	@echo "Waiting for test committer to be ready..."
@@ -237,7 +240,7 @@ clean-fablo:  ## Prune fablo state
 	rm -rf testdata/fablo/snapshot.fablo.tar.gz
 
 .PHONY: start-full
-start-full:  ## Start the full multi-party fabric-x network (docker)
+start-full: install-chaguar-tools  ## Start the full multi-party fabric-x network (docker)
 	@if nc -z localhost 7050 2>/dev/null; then echo "Error: port 7050 is already in use — stop any running Fabric orderer before starting."; exit 1; fi
 	@mkdir -p \
 		data/orderers/party1-router data/orderers/party1-batcher \

@@ -12,22 +12,28 @@ Parties:
     TLSCACerts:
       - /crypto/ordererOrganizations/orderer-org-1/msp/tlscacerts/tlsca.orderer-org-1-cert.pem
     RouterConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/router.orderer-org-1/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/router.orderer-org-1/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/router.orderer-org-1/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/router.orderer-org-1/msp/signcerts/router.orderer-org-1-cert.pem
       Host: orderer-party1-router
       Port: 7050
     BatchersConfig:
       - ShardID: 1
         SignCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/batcher1.orderer-org-1/msp/signcerts/batcher1.orderer-org-1-cert.pem
-        TLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/batcher1.orderer-org-1/tls/server.crt
+        ServerTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/batcher1.orderer-org-1/tls/server.crt
+        ClientTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/batcher1.orderer-org-1/tls/server.crt
         Host: orderer-party1-batcher
         Port: 7051
     ConsenterConfig:
       SignCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/consenter.orderer-org-1/msp/signcerts/consenter.orderer-org-1-cert.pem
-      TLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/consenter.orderer-org-1/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/consenter.orderer-org-1/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/consenter.orderer-org-1/tls/server.crt
       Host: orderer-party1-consenter
       Port: 7052
     AssemblerConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/assembler.orderer-org-1/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/assembler.orderer-org-1/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/assembler.orderer-org-1/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-1/orderers/party1/assembler.orderer-org-1/msp/signcerts/assembler.orderer-org-1-cert.pem
       Host: orderer-party1-assembler
       Port: 7053
 
@@ -37,22 +43,28 @@ Parties:
     TLSCACerts:
       - /crypto/ordererOrganizations/orderer-org-2/msp/tlscacerts/tlsca.orderer-org-2-cert.pem
     RouterConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/router.orderer-org-2/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/router.orderer-org-2/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/router.orderer-org-2/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/router.orderer-org-2/msp/signcerts/router.orderer-org-2-cert.pem
       Host: orderer-party2-router
       Port: 7150
     BatchersConfig:
       - ShardID: 1
         SignCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/batcher1.orderer-org-2/msp/signcerts/batcher1.orderer-org-2-cert.pem
-        TLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/batcher1.orderer-org-2/tls/server.crt
+        ServerTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/batcher1.orderer-org-2/tls/server.crt
+        ClientTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/batcher1.orderer-org-2/tls/server.crt
         Host: orderer-party2-batcher
         Port: 7151
     ConsenterConfig:
       SignCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/consenter.orderer-org-2/msp/signcerts/consenter.orderer-org-2-cert.pem
-      TLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/consenter.orderer-org-2/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/consenter.orderer-org-2/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/consenter.orderer-org-2/tls/server.crt
       Host: orderer-party2-consenter
       Port: 7152
     AssemblerConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/assembler.orderer-org-2/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/assembler.orderer-org-2/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/assembler.orderer-org-2/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-2/orderers/party2/assembler.orderer-org-2/msp/signcerts/assembler.orderer-org-2-cert.pem
       Host: orderer-party2-assembler
       Port: 7153
 
@@ -62,22 +74,28 @@ Parties:
     TLSCACerts:
       - /crypto/ordererOrganizations/orderer-org-3/msp/tlscacerts/tlsca.orderer-org-3-cert.pem
     RouterConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/router.orderer-org-3/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/router.orderer-org-3/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/router.orderer-org-3/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/router.orderer-org-3/msp/signcerts/router.orderer-org-3-cert.pem
       Host: orderer-party3-router
       Port: 7250
     BatchersConfig:
       - ShardID: 1
         SignCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/batcher1.orderer-org-3/msp/signcerts/batcher1.orderer-org-3-cert.pem
-        TLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/batcher1.orderer-org-3/tls/server.crt
+        ServerTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/batcher1.orderer-org-3/tls/server.crt
+        ClientTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/batcher1.orderer-org-3/tls/server.crt
         Host: orderer-party3-batcher
         Port: 7251
     ConsenterConfig:
       SignCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/consenter.orderer-org-3/msp/signcerts/consenter.orderer-org-3-cert.pem
-      TLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/consenter.orderer-org-3/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/consenter.orderer-org-3/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/consenter.orderer-org-3/tls/server.crt
       Host: orderer-party3-consenter
       Port: 7252
     AssemblerConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/assembler.orderer-org-3/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/assembler.orderer-org-3/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/assembler.orderer-org-3/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-3/orderers/party3/assembler.orderer-org-3/msp/signcerts/assembler.orderer-org-3-cert.pem
       Host: orderer-party3-assembler
       Port: 7253
 
@@ -87,22 +105,28 @@ Parties:
     TLSCACerts:
       - /crypto/ordererOrganizations/orderer-org-4/msp/tlscacerts/tlsca.orderer-org-4-cert.pem
     RouterConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/router.orderer-org-4/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/router.orderer-org-4/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/router.orderer-org-4/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/router.orderer-org-4/msp/signcerts/router.orderer-org-4-cert.pem
       Host: orderer-party4-router
       Port: 7350
     BatchersConfig:
       - ShardID: 1
         SignCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/batcher1.orderer-org-4/msp/signcerts/batcher1.orderer-org-4-cert.pem
-        TLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/batcher1.orderer-org-4/tls/server.crt
+        ServerTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/batcher1.orderer-org-4/tls/server.crt
+        ClientTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/batcher1.orderer-org-4/tls/server.crt
         Host: orderer-party4-batcher
         Port: 7351
     ConsenterConfig:
       SignCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/consenter.orderer-org-4/msp/signcerts/consenter.orderer-org-4-cert.pem
-      TLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/consenter.orderer-org-4/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/consenter.orderer-org-4/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/consenter.orderer-org-4/tls/server.crt
       Host: orderer-party4-consenter
       Port: 7352
     AssemblerConfig:
-      TLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/assembler.orderer-org-4/tls/server.crt
+      ServerTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/assembler.orderer-org-4/tls/server.crt
+      ClientTLSCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/assembler.orderer-org-4/tls/server.crt
+      SignCert: /crypto/ordererOrganizations/orderer-org-4/orderers/party4/assembler.orderer-org-4/msp/signcerts/assembler.orderer-org-4-cert.pem
       Host: orderer-party4-assembler
       Port: 7353
 
@@ -127,7 +151,9 @@ Consensus:
     speedupviewchange: false
     leaderrotation: false
     decisionsperleader: 0
-    requestmaxbytes: 10240
+    # Must be >= Batching.RequestMaxBytes below, so that config transactions the
+    # routers reject for size are rejected by the consenters too.
+    requestmaxbytes: 1048576
     requestpoolsubmittimeout: 5s
 
 Batching:
