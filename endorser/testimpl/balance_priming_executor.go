@@ -13,7 +13,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/hyperledger/fabric-x-evm/api/endorsementpb"
 	"github.com/hyperledger/fabric-x-evm/endorser/execution"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/endorsement"
@@ -113,26 +112,21 @@ func (e *BalancePrimingExecutor) Execute(tx *types.Transaction) (endorsement.Exe
 		sa.SetSender()
 	}
 
-	// Execute the transaction using the base Executor
-	_, usedGas, err := e.Executor.Send(tx)
+	res, err := execution.Endorse(e.Executor, tx, e.Executor.BlockCtx.Time)
 	if err != nil {
-		return endorsement.ExecutionResult{}, err
+		return res, err
 	}
+	res.RWS.Reads = filterReads(res.RWS.Reads)
+	return res, nil
+}
 
-	r := e.state.Result()
-
-	// Remove all read dependencies whose key contains the suffix ":code"
-	filteredReads := make([]blocks.KVRead, 0, len(r.Reads))
-	for _, read := range r.Reads {
+// filterReads drops :code and :bal reads so primed accounts create no MVCC dependency.
+func filterReads(reads []blocks.KVRead) []blocks.KVRead {
+	filtered := make([]blocks.KVRead, 0, len(reads))
+	for _, read := range reads {
 		if !strings.HasSuffix(read.Key, ":code") && !strings.HasSuffix(read.Key, ":bal") {
-			filteredReads = append(filteredReads, read)
+			filtered = append(filtered, read)
 		}
 	}
-	r.Reads = filteredReads
-
-	return execution.NewResult(r, e.state.Logs(), &endorsementpb.ExecutionMetadata{
-		Status:    endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS,
-		GasUsed:   usedGas,
-		Timestamp: e.Executor.BlockCtx.Time,
-	}, "")
+	return filtered
 }
