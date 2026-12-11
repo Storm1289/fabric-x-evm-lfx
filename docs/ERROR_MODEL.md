@@ -7,7 +7,7 @@
 Today the codebase has no shared notion of what kind of failure an error represents,
 and the classifications it does have are local, mutually incompatible, and erased as
 soon as the error is returned. On the endorse path, `classify()`
-([`endorser.go:171`](../endorser/core/endorser.go)) maps engine error types onto wire
+([`endorser.go:172`](../endorser/core/endorser.go)) maps engine error types onto wire
 statuses, and `ExecuteTransaction` ([`endorse.go:78`](../gateway/core/endorse.go))
 turns those statuses back into behaviour. The commit pipeline classifies nothing at
 all: its dispatch loop hands the first handler error to a sink, and the sink panics on
@@ -44,7 +44,8 @@ first, staged so that nothing is classified on the commit that introduces the pa
 each sink starts rejecting `Unknown` only once its own sources are converted, which makes
 the per-kind counter a measure of how far the migration has got. One question the model
 does not settle is what a client should see when its transaction is `Rejected`, because no
-standard JSON-RPC shape exists for a permanent rejection; it is left open at the end.
+standard JSON-RPC shape exists for a permanent rejection; it is left
+[open at the end](#open-questions).
 
 ## Scope and non-goals
 
@@ -55,17 +56,21 @@ In scope:
   runs per block.
 - The resume height, because panicking is a designed outcome and the restart point
   decides whether a restart is safe. A restart subscribes from one past the height the
-  block store reports, and the block store is the first handler in the chain, so a
-  restart never replays a block for the handlers behind it — it skips one. A panic in
-  `Gateway.Handle` therefore loses that block's transactions for the queue and the nonce
-  gate for good.
+  block store reports, and the only handler ahead of the block store is the in-process
+  endorser's KVS ([`app.go:238`](../gateway/app/app.go)), so a restart never replays a
+  block for the handlers behind it — it skips one. A panic in `Gateway.Handle` therefore
+  loses that block's transactions for the queue and the nonce gate for good. The KVS is
+  the one handler a restart can re-deliver a block to, and it is already built for that:
+  it verifies a tip redelivery against what it applied, so an identical replay is a no-op
+  and a differing one is an error
+  ([`lightkvs.go:314`](../endorser/storage/lightkvs.go)).
 - Making a retried commit handler replay-safe, because a per-handler retry is what hands
   the same block to the same handler twice. `Gateway.Handle` is the one that cannot take
   it: it has no record of what it has already handled, and a re-delivered block whose
   transactions conflicted reaches `adopt`, which executes and submits them again. Each
   handler that is retried keeps the height it last completed and returns early at or
   below it.
-- Done is defined by the sequencing section: the model is complete for these paths on
+- Done is defined by the [sequencing section](#sequencing): the model is complete for these paths on
   the commit where the last sink rejects `Unknown`.
 
 Out of scope:
@@ -77,7 +82,7 @@ Out of scope:
   to start, where a message for an operator beats a policy.
 - A client-visible error for a rejected transaction, and the window in which two
   transactions at one nonce both pass pre-flight. Replacement transactions (#62) would
-  remove most of the latter; both stay open at the end.
+  remove most of the latter; both stay [open at the end](#open-questions).
 
 What does not change:
 
@@ -181,7 +186,7 @@ binary. A kind read back out of `Response.Payload` is a statement another organi
 endorser makes, across a version boundary this deployment does not control, and it
 cannot carry the same authority. A kind that arrives from outside this process is
 therefore never `Programming`: `proposalResponse`
-([`client.go:165`](../endorser/client/client.go)) is the one function that lifts a remote
+([`client.go:177`](../endorser/client/client.go)) is the one function that lifts a remote
 endorser's payload into a response the gateway reads, so it is the one place the
 demotion to `Terminal` belongs. That is the same argument the unknown-status rows below
 make, applied once at the boundary rather than row by row.
@@ -225,8 +230,12 @@ deliberately not the phrasing, because it invites the opposite reading.
 
 `ExecuteTransaction` has to join its endorsers' errors for this to apply. Today it returns
 the first error in slice order ([`endorse.go:172`](../gateway/core/endorse.go)), which
-picks by goroutine layout rather than by meaning, so a blip from the first endorser hides
-a rejection from the second.
+picks by the order the endorsers are configured in, the local one first, rather than by
+meaning, so a blip from the first endorser hides a rejection from the second. The pick is
+at least deterministic, since each endorser writes into its own slot. The one piece of
+meaning it does respect has to survive the join: the loop makes two passes and a
+cancellation can only win the second, so an endorser aborted by a sibling's failure never
+hides that failure.
 
 One disagreement is not resolved by the ordering at all, because the disagreement is
 itself the diagnosis: if one endorser reports the nonce as too low and another reports it
@@ -255,7 +264,7 @@ takes to recover, and how much of the pipeline an attempt occupies. A policy is 
 derived from another component's timers, and it does not have to keep a transaction's
 successors from being evicted while it runs: their nonce has not moved, so the client
 resubmits them. (One existing budget is justified by exactly that kind of cross-component
-argument, in [`depgraph_queue.go:53`](../gateway/core/depgraph_queue.go), and its comment
+argument, in [`depgraph_queue.go:54`](../gateway/core/depgraph_queue.go), and its comment
 should be rewritten to say what the budget is really for.)
 
 What a policy does have to respect is the pipeline it occupies while it waits. An
@@ -291,20 +300,20 @@ complete rather than indicative. These are the places where an error on this pat
 | Sink | Where | What it owns |
 |---|---|---|
 | The RPC boundary | [`eth.go:270`](../gateway/api/eth.go) | the client's synchronous answer, for everything up to and including admission |
-| The endorser's `Execute` | [`endorser.go:83`](../endorser/core/endorser.go) | turning an error into a status and a kind on the wire; logging belongs here, not in the engine below it |
-| `submitToManager` | [`depgraph_queue.go:409`](../gateway/core/depgraph_queue.go) | the first endorsement, and the retry policy for that call |
-| `worker` | [`api.go:165`](../gateway/core/api.go) | the final endorsement, made when the stored one cannot be reused, and the retry policy for that call |
-| `markReady` | [`depgraph_queue.go:527`](../gateway/core/depgraph_queue.go) | what the dependency manager hands back |
+| The endorser's `Execute` | [`endorser.go:84`](../endorser/core/endorser.go) | turning an error into a status and a kind on the wire; logging belongs here, not in the engine below it |
+| `submitToManager` | [`depgraph_queue.go:482`](../gateway/core/depgraph_queue.go) | the first endorsement, and the retry policy for that call |
+| `worker` | [`api.go:174`](../gateway/core/api.go) | the final endorsement, made when the stored one cannot be reused, and the retry policy for that call |
+| `markReady` | [`depgraph_queue.go:600`](../gateway/core/depgraph_queue.go) | what the dependency manager hands back |
 | `BatchSubmitter.worker` | [`batch_submitter.go:138`](../gateway/core/batch_submitter.go) | the orderer's answer |
 | `nonceGate.Observe` | [`nonce_parking.go:272`](../gateway/core/nonce_parking.go) | a parked transaction released by a commit, which has no caller left |
-| `untrackOrRetry` via `Handle` | [`depgraph_queue.go:731`](../gateway/core/depgraph_queue.go) | the MVCC retry budget and the conflicts it cannot resolve |
+| `untrackOrRetry` via `Handle` | [`depgraph_queue.go:906`](../gateway/core/depgraph_queue.go) | the MVCC retry budget and the conflicts it cannot resolve |
 
 Two places stop being sinks. `ExecuteTransaction` logs and debug-panics over a server
 fault or an unrecognised status today ([`endorse.go:145`](../gateway/core/endorse.go)),
 which is what flattens the endorser's four distinct faults into one branch; once the
 kind rides on the wire it classifies and returns, and the sink that called it decides.
 `batchLoop` drops a whole pending batch when the context is done
-([`depgraph_queue.go:486`](../gateway/core/depgraph_queue.go)) without untracking those
+([`depgraph_queue.go:560`](../gateway/core/depgraph_queue.go)) without untracking those
 transactions, which leaves entries behind that nothing will ever finish; a cancellation
 there should untrack rather than warn.
 
@@ -349,10 +358,15 @@ outside a release build, and nothing else panics at all.
 | Endorsement | A remote endorser's response carries no readable read-write set, although its status was committable | `Terminal` | not noticed here: the payload is never examined, and the mismatch surfaces at submission as a bytewise payload difference, dropped as if the orderer had failed | checked where the responses are collected, so the fault names the endorser; error log and alert, dropped, no retry |
 | Scheduling | The dependency manager returns a reference this queue never issued | `Programming` | error log, debug-panic, node handed back | node handed back, per-kind counter, and now fatal in a release build too |
 | Scheduling | A released node belongs to a transaction the queue no longer tracks | not a fault | warning, node handed back | unchanged |
+| Submission | The endorsement's proposal yields no Fabric transaction id, so the attempt cannot be named: a header that will not parse, or a proposal naming no id | `Programming` | error log and debug-panic, then the attempt is submitted unnamed and unattributable | now fatal in a release build too |
 | Submission | The orderer call fails in transport or times out | `Transient` | dropped and completed | retried once a guard exists against resubmitting a transaction that landed; until then dropped and counted |
 | Submission | Two endorsers both endorsed, but their read-write sets differ, so the envelope cannot be packaged — typically one endorser is a block behind ([#421](https://github.com/hyperledger/fabric-x-evm/issues/421)) | `Transient` | the packaging error comes back from `Submit` and is dropped and completed as if the broadcast had failed | re-endorsed rather than resubmitted, since the same envelope fails identically; waiting for the lagging endorser needs its block number ([#463](https://github.com/hyperledger/fabric-x-evm/issues/463)) |
 | Submission | The orderer refuses the envelope: the channel policy does not accept the gateway's signing identity, the envelope is malformed, or the transaction id is a duplicate | `Transient` | invisible to this gateway: the orderer answers asynchronously, the SDK's reply reader logs a non-SUCCESS reply at WARN and returns nothing, and the replies carry no transaction id and no ordering, so none of them can be attributed to an envelope | no sink can act on it until a refusal becomes observable at all ([#467](https://github.com/hyperledger/fabric-x-evm/issues/467)), so there is nothing to classify yet; until then it is one of the ways a transaction is lost after submission ([#423](https://github.com/hyperledger/fabric-x-evm/issues/423)) |
 | After submission | The orderer accepted the transaction and it never appears in a block | no error exists | nothing happens: the node is never handed back, so its dependents wait for good ([#423](https://github.com/hyperledger/fabric-x-evm/issues/423)) | out of reach of this model; it needs a deadline, not a kind |
+| After a commit | A committed transaction carries no commit status at all, which the committer documents as impossible, so the gateway cannot say what the ledger did with it | `Terminal` | error log and debug-panic, loud even during catch-up, treated as rejected and no row stored | error log and alert, still treated as rejected, no longer fatal in a release build |
+| After a commit | A committed transaction carries no Fabric transaction id, so no conflict for it can be attributed to an attempt | `Terminal` | error log and debug-panic once the queue is live, debug log during catch-up | error log and alert, no longer fatal in a release build |
+| After a commit | The conflict belongs to an earlier attempt of a resubmitted transaction: it names a Fabric transaction id this entry never submitted, or this queue has not started the entry yet | not a fault | warning, counter, nothing scheduled, the entry keeps its place | unchanged |
+| After a commit | A conflicted transaction has no entry in this queue at all, so nothing can retry it and it is final | no error exists | warning naming the nonce the client must resubmit, counter | unchanged: one of the ways a transaction is lost after submission ([#423](https://github.com/hyperledger/fabric-x-evm/issues/423)), not a fault this node can act on |
 | After a commit | A conflicted transaction exhausts the MVCC retry budget | `Terminal` | error log naming both possible causes, counter, debug-panic, node released | unchanged, with the kind counted: one cause is an external writer and the other a contract that varies the keys it touches, which a client can deploy |
 | After a commit | A conflicted transaction is untracked and its bytes do not decode | `Terminal` | debug-panic, node released | error log and alert, dropped, no longer fatal in a release build |
 | After a commit | A conflicted transaction is re-admitted and the admitted channel is full | `Transient` | debug-panic | log, count and drop, since there is no caller left to answer |
@@ -418,7 +432,7 @@ never seen. They land in the same branch, which is why the kind has to ride on t
 The failing state read is the one row whose change is more than a classification. The
 read panics because geth's `vm.StateDB` interface has no error returns, so the
 implementation has nowhere to put the failure
-([`statedb.go:362`](../endorser/execution/statedb.go) and six more like it), and the only
+([`statedb.go:390`](../endorser/execution/statedb.go) and six more like it), and the only
 `recover` in the repository is in the filters API, nowhere near this path. Returning a
 transient fault therefore means recovering at the endorser's `Execute` boundary and
 classifying there, not changing the read. That recover earns its keep twice over: it is
@@ -430,6 +444,18 @@ holds because `New` sets `g.Signer` once and `NewNonceGate` passes that same val
 through. `core.New` does accept a caller-supplied `NonceSequencer`, and one built with a
 different signer would break the invariant rather than reveal a bug in this code.
 
+The Fabric transaction id those two rows turn on is asserted at two further points, and
+neither is a row of its own. `RecordAttempt`
+([`depgraph_queue.go:717`](../gateway/core/depgraph_queue.go)) states the precondition on
+the exported method, and `staleConflict`
+([`depgraph_queue.go:211`](../gateway/core/depgraph_queue.go)) guards the comparison
+itself. Both are unreachable in a debug build, since the two rows above have already
+stopped it, and both exist because `DebugPanic` is a no-op under `-tags release`. That is
+also what the `Programming` row costs if it is ever reached in production: the id goes
+missing quietly, attribution switches off for that one entry, and the stale-conflict guard
+falls back to the behaviour that predates it, which is what put two copies of one
+transaction on the ready list to begin with.
+
 The unknown status is split by who reported it, because the invariant is not the same.
 The in-process endorser is built from the same tree as the gateway, so a status the
 gateway cannot name means the gateway's own switch is out of date, which is a fault in
@@ -438,11 +464,24 @@ deployment mismatch rather than a violated invariant, and panicking over it woul
 crash-loop the gateway through a rolling upgrade. The gateway already knows which
 endorser answered, since the local one is the first entry in its list.
 
+"Unknown" is measured against the four statuses the endorse path can produce, not against
+every status in `common`. `StatusHistoryUnavailable` is the one the transaction path never
+reaches: `classify` has a branch for it, but only a snapshot taken at a named height can
+produce it, and a transaction is always executed on the latest
+([`executor.go:235`](../endorser/execution/executor.go)), so it belongs to the call and
+query paths this model does not cover. A gateway that met it on the endorse path would be
+right to treat it as a status it does not know.
+
 Several outcomes look like failures and are not. An EVM revert and an execution failure
 are committed with a receipt at `status = 0`, so neither is a fault. An MVCC conflict is
-retried and leaves no receipt, because the transaction will run again. A rejection the
-ledger records for any other reason is committed with `status = 0` and is likewise an
-outcome. A node the dependency manager releases for a transaction the queue no longer
+retried and leaves no receipt, because the transaction will run again. A conflict that
+names an attempt this entry never submitted, or that arrives before this queue has
+started the entry at all, is not even that: the entry's own attempt is still to come, and
+retrying would leave two copies of one transaction on the ready list. A rejection the
+ledger records for any other reason is not an outcome a client can read: `onlyApplied`
+drops its row rather than storing one, precisely so that no `status = 0` receipt claims a
+nonce the rejection never spent, which leaves the transaction answering null and its
+sender untold. A node the dependency manager releases for a transaction the queue no longer
 tracks is not a fault: it is what a completed or already-committed transaction looks like
 from the manager's side, so the node is handed straight back. A cancellation is not a
 fault either, including one that cuts a rate-limited submission short, and every sink
@@ -462,3 +501,66 @@ to null.
 ## The commit-notification pipeline
 
 TBD
+
+## Sequencing
+
+The model is adopted in stages, each of which stands on its own and could become its own
+issue. No stage leaves a sink reading a kind its sources do not yet set.
+
+1. **The `fault` package, with nothing classified.** `Kind`, the `FaultKind() Kind`
+   interface, `fault.Wrap`, `fault.KindOf` and the join ordering, with tests. No source
+   claims a kind and no sink reads one, so every error is `Unknown` and no behaviour
+   changes.
+2. **The per-sink kind counter.** The named metric, labelled by sink and kind, defined in
+   the metrics package. Every sink on the endorse path logs and counts from `KindOf`, and
+   treats `Unknown` as `Terminal` for now. From here the migration is measurable: the
+   `Unknown` count per sink is how much is left to do.
+3. **The endorser classifies, and the kind rides on the wire.** The endorser's sources
+   claim their kinds, `Execute` writes the fault record into `Response.Payload` and keeps
+   the logging that belongs there, and `proposalResponse` demotes a remote `Programming`
+   to `Terminal` at the boundary.
+4. **The recover at the endorser's `Execute` boundary.** This is what turns a failing
+   state read from a process death into a `Transient` fault, and what stops an in-process
+   endorser from taking the gateway down with it.
+5. **The gateway sinks act on the kind.** `ExecuteTransaction` joins its endorsers'
+   errors and stops being a sink; `submitToManager` and `worker` retry transport faults
+   under their own policies; admission answers `-32603` where the table says so; and each
+   sink rejects `Unknown` as its own sources are converted. The endorse path is done on
+   the commit where the last of them does.
+6. **The replay guard and the resume height.** Each commit handler that is retried keeps
+   the height it last completed and returns early at or below it, which is what makes a
+   per-handler retry safe to introduce at all.
+7. **The commit-notification pipeline**, whose sinks and failures are the section above.
+   It is done on the same terms: its last sink rejects `Unknown`.
+
+Stages 1 and 2 come before everything after them. Stages 3 and 4 are the endorser's side
+and 5 the gateway's, so 3 precedes 5 while 4 is independent of both, and 6 precedes 7.
+
+## Open questions
+
+Four things this document does not settle.
+
+- **What a client sees when its transaction is `Rejected` after admission.** The
+  transaction already has a hash and the client is no longer waiting on a call, and
+  JSON-RPC has no shape for a permanent rejection: there is no receipt, because the
+  transaction never reaches a block, and `eth_getTransactionByHash` only turns from
+  pending to null, which is what a dropped or an expired transaction looks like too. The
+  kind reaches the sink, so the fault can be logged and counted apart; telling the
+  submitter needs a channel that does not exist yet.
+- **Two transactions at one nonce that both pass pre-flight.** The model classifies the
+  rejection the loser earns at the endorser, but nothing closes the window itself.
+  Replacement transactions with a fee-bump rule
+  ([#62](https://github.com/hyperledger/fabric-x-evm/issues/62)) would remove most of it.
+- **A transaction the orderer accepted that never commits, and an envelope the orderer
+  refused.** Neither produces an error value, so neither has a kind. The first needs a
+  deadline and a guard against resubmitting a transaction that did in fact land
+  ([#423](https://github.com/hyperledger/fabric-x-evm/issues/423)); the second needs a
+  refusal to become observable at all
+  ([#467](https://github.com/hyperledger/fabric-x-evm/issues/467)).
+- **The granularity of a kind under batching.** If a chain of transactions is endorsed
+  and submitted as one Fabric-X transaction
+  ([#452](https://github.com/hyperledger/fabric-x-evm/issues/452)), a technical fault
+  fails the whole batch, and what becomes of one rejected transaction inside a batch —
+  the batch is rejected with it, or that transaction alone is marked and the rest
+  commit — is open there. Either way the `Transient` and `Rejected` rows of the endorse
+  table would apply per batch rather than per transaction.
