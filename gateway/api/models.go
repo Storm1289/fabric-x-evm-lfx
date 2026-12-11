@@ -49,6 +49,8 @@ func (r *rpcReceipt) MarshalJSON() ([]byte, error) {
 	if r.ContractAddress == (common.Address{}) {
 		m["contractAddress"] = nil
 	}
+	// Required by the spec, but geth's omitempty drops a legacy transaction's 0x0.
+	m["type"] = hexutil.Uint64(r.Type)
 
 	return json.Marshal(m)
 }
