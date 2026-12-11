@@ -265,6 +265,98 @@ func (x *Logs) GetLogs() []*Log {
 	return nil
 }
 
+// BatchExecutionMetadata holds one ExecutionMetadata per Ethereum transaction,
+// in the order of the transaction's args.
+type BatchExecutionMetadata struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Txs           []*ExecutionMetadata   `protobuf:"bytes,1,rep,name=txs,proto3" json:"txs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BatchExecutionMetadata) Reset() {
+	*x = BatchExecutionMetadata{}
+	mi := &file_api_endorsementpb_execution_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BatchExecutionMetadata) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BatchExecutionMetadata) ProtoMessage() {}
+
+func (x *BatchExecutionMetadata) ProtoReflect() protoreflect.Message {
+	mi := &file_api_endorsementpb_execution_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BatchExecutionMetadata.ProtoReflect.Descriptor instead.
+func (*BatchExecutionMetadata) Descriptor() ([]byte, []int) {
+	return file_api_endorsementpb_execution_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *BatchExecutionMetadata) GetTxs() []*ExecutionMetadata {
+	if x != nil {
+		return x.Txs
+	}
+	return nil
+}
+
+// BatchLogs holds the logs of each Ethereum transaction, in the order of the
+// transaction's args; empty for one that did not succeed.
+type BatchLogs struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Txs           []*Logs                `protobuf:"bytes,1,rep,name=txs,proto3" json:"txs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BatchLogs) Reset() {
+	*x = BatchLogs{}
+	mi := &file_api_endorsementpb_execution_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BatchLogs) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BatchLogs) ProtoMessage() {}
+
+func (x *BatchLogs) ProtoReflect() protoreflect.Message {
+	mi := &file_api_endorsementpb_execution_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BatchLogs.ProtoReflect.Descriptor instead.
+func (*BatchLogs) Descriptor() ([]byte, []int) {
+	return file_api_endorsementpb_execution_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *BatchLogs) GetTxs() []*Logs {
+	if x != nil {
+		return x.Txs
+	}
+	return nil
+}
+
 var File_api_endorsementpb_execution_proto protoreflect.FileDescriptor
 
 const file_api_endorsementpb_execution_proto_rawDesc = "" +
@@ -280,7 +372,11 @@ const file_api_endorsementpb_execution_proto_rawDesc = "" +
 	"\x06topics\x18\x02 \x03(\fR\x06topics\x12\x12\n" +
 	"\x04data\x18\x03 \x01(\fR\x04data\".\n" +
 	"\x04Logs\x12&\n" +
-	"\x04logs\x18\x01 \x03(\v2\x12.endorsementpb.LogR\x04logs*\xb1\x01\n" +
+	"\x04logs\x18\x01 \x03(\v2\x12.endorsementpb.LogR\x04logs\"L\n" +
+	"\x16BatchExecutionMetadata\x122\n" +
+	"\x03txs\x18\x01 \x03(\v2 .endorsementpb.ExecutionMetadataR\x03txs\"2\n" +
+	"\tBatchLogs\x12%\n" +
+	"\x03txs\x18\x01 \x03(\v2\x13.endorsementpb.LogsR\x03txs*\xb1\x01\n" +
 	"\x0fExecutionStatus\x12 \n" +
 	"\x1cEXECUTION_STATUS_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18EXECUTION_STATUS_SUCCESS\x10\x01\x12\x1d\n" +
@@ -301,21 +397,25 @@ func file_api_endorsementpb_execution_proto_rawDescGZIP() []byte {
 }
 
 var file_api_endorsementpb_execution_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_api_endorsementpb_execution_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_api_endorsementpb_execution_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_api_endorsementpb_execution_proto_goTypes = []any{
-	(ExecutionStatus)(0),      // 0: endorsementpb.ExecutionStatus
-	(*ExecutionMetadata)(nil), // 1: endorsementpb.ExecutionMetadata
-	(*Log)(nil),               // 2: endorsementpb.Log
-	(*Logs)(nil),              // 3: endorsementpb.Logs
+	(ExecutionStatus)(0),           // 0: endorsementpb.ExecutionStatus
+	(*ExecutionMetadata)(nil),      // 1: endorsementpb.ExecutionMetadata
+	(*Log)(nil),                    // 2: endorsementpb.Log
+	(*Logs)(nil),                   // 3: endorsementpb.Logs
+	(*BatchExecutionMetadata)(nil), // 4: endorsementpb.BatchExecutionMetadata
+	(*BatchLogs)(nil),              // 5: endorsementpb.BatchLogs
 }
 var file_api_endorsementpb_execution_proto_depIdxs = []int32{
 	0, // 0: endorsementpb.ExecutionMetadata.status:type_name -> endorsementpb.ExecutionStatus
 	2, // 1: endorsementpb.Logs.logs:type_name -> endorsementpb.Log
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	1, // 2: endorsementpb.BatchExecutionMetadata.txs:type_name -> endorsementpb.ExecutionMetadata
+	3, // 3: endorsementpb.BatchLogs.txs:type_name -> endorsementpb.Logs
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_api_endorsementpb_execution_proto_init() }
@@ -329,7 +429,7 @@ func file_api_endorsementpb_execution_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_endorsementpb_execution_proto_rawDesc), len(file_api_endorsementpb_execution_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
