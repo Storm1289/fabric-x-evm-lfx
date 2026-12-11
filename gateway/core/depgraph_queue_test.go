@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chaguar/committer/api/servicepb"
 	"github.com/Chaguar/committer/service/coordinator/dependencygraph"
+	"github.com/Chaguar/common/api/committerpb"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
@@ -759,6 +761,48 @@ func TestDepGraphQueue_SeparateForestsStartTogether(t *testing.T) {
 	require.Never(t, func() bool { return readyCount(q) > 2 }, 200*time.Millisecond, 10*time.Millisecond)
 	started := map[common.Hash]bool{dequeueHash(t, q): true, dequeueHash(t, q): true}
 	require.Equal(t, map[common.Hash]bool{alone.Hash(): true, pair1.Hash(): true}, started)
+}
+
+// A fork: b and c each clash with a but not with each other, so the manager
+// emits one set with levels {a} then {b, c}. The queue flattens it and runs the
+// three one at a time, in level order.
+func TestDepGraphQueue_ForkedSetRunsFlattenedInLevelOrder(t *testing.T) {
+	q, e := newDepQueueWith(t, pinnedBatches(3))
+	a, b, c := txWithNonce(1), txWithNonce(2), txWithNonce(3)
+	e.touches(a, "left", "right")
+	e.touches(b, "left")
+	e.touches(c, "right")
+	for _, tx := range []*types.Transaction{a, b, c} {
+		require.NoError(t, q.Enqueue(tx))
+	}
+
+	rest := [][]common.Hash{{b.Hash(), c.Hash()}, {c.Hash()}, {}}
+	for i, want := range []*types.Transaction{a, b, c} {
+		requireReady(t, q, 1)
+		require.Equal(t, want.Hash(), dequeueHash(t, q), "member %d must run in level order", i)
+
+		parked, tracked := parkedForest(t, q, want)
+		require.True(t, tracked)
+		require.Equal(t, rest[i], parked, "member %d must hold the members after it", i)
+		require.Never(t, func() bool { return readyCount(q) > 0 }, 200*time.Millisecond, 10*time.Millisecond)
+
+		require.NoError(t, q.Handle(context.Background(), fabricCommittedBlock(want)))
+	}
+	require.Zero(t, q.InFlight())
+}
+
+func TestFlattenLevels(t *testing.T) {
+	n := func(id string) *dependencygraph.TransactionNode {
+		return &dependencygraph.TransactionNode{VerifierTx: &servicepb.TxWithRef{Ref: &committerpb.TxRef{TxId: id}}}
+	}
+	a, b, c, d, x := n("a"), n("b"), n("c"), n("d"), n("x")
+
+	got := flattenLevels([]dependencygraph.ExecutionLevels{
+		{{a}, {b, c}, {d}},
+		{{x}},
+	})
+	require.Equal(t, []dependencygraph.TxNodeBatch{{a, b, c, d}, {x}}, got)
+	require.Empty(t, flattenLevels(nil))
 }
 
 // A member that is no longer tracked when its turn comes is handed back rather

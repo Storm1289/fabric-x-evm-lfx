@@ -247,7 +247,7 @@ func (t *trackedTx) staleConflict(blockTxID string) bool {
 // Persistence: in-memory only, like the queues it replaces.
 type DepGraphQueue struct {
 	incoming  chan *dependencygraph.TransactionBatch
-	outgoing  chan []dependencygraph.TxNodeBatch
+	outgoing  chan []dependencygraph.ExecutionLevels
 	validated chan dependencygraph.TxNodeBatch
 	admitted  chan admittedTx
 	endorsed  chan endorsedTx
@@ -329,7 +329,7 @@ func NewDepGraphQueue(cfg *config.DepGraphQueue) *DepGraphQueue {
 
 	q := &DepGraphQueue{
 		incoming:       make(chan *dependencygraph.TransactionBatch, chanSize),
-		outgoing:       make(chan []dependencygraph.TxNodeBatch, chanSize),
+		outgoing:       make(chan []dependencygraph.ExecutionLevels, chanSize),
 		validated:      make(chan dependencygraph.TxNodeBatch, chanSize),
 		admitted:       make(chan admittedTx, chanSize),
 		endorsed:       make(chan endorsedTx, chanSize),
@@ -348,12 +348,12 @@ func NewDepGraphQueue(cfg *config.DepGraphQueue) *DepGraphQueue {
 	// the provider, so a nil one panics on construction.
 	q.metrics = monitoring.NewProvider()
 
-	mgr := dependencygraph.NewForestManager(&dependencygraph.ForestParameters{
-		IncomingTxs:               q.incoming,
-		OutgoingDepFreeForests:    q.outgoing,
-		IncomingValidatedTxsNode:  q.validated,
-		NumOfLocalDepConstructors: 1,
-		WaitingTxsLimit:           waitingTxsLimit,
+	mgr := dependencygraph.NewConflictSetManager(&dependencygraph.ConflictSetParameters{
+		IncomingTxs:                 q.incoming,
+		OutgoingDepFreeConflictSets: q.outgoing,
+		IncomingCompletedTxs:        q.validated,
+		NumOfLocalDepConstructors:   1,
+		WaitingTxsLimit:             waitingTxsLimit,
 		// No sampling interval since committer v1.0.6: the manager reports its
 		// queue sizes on scrape rather than from a ticker of its own, so the
 		// QueueMonitorSamplingTime this used to need is gone.
@@ -587,17 +587,30 @@ func (q *DepGraphQueue) drainReleased() {
 		select {
 		case <-q.ctx.Done():
 			return
-		case forests, ok := <-q.outgoing:
+		case sets, ok := <-q.outgoing:
 			// STEP 9: tx released by the dep manager as clash-free – report the
 			// remaining depth of the outgoing channel.
 			if !ok {
 				return
 			}
 			metrics.Default().SetQueue(metrics.QueueDepgraphOutgoing, len(q.outgoing))
-			depGraphLogger.Debugf("DepGraphQueue.drainReleased() received %d forests from dependency manager", len(forests))
-			q.markReady(forests)
+			depGraphLogger.Debugf("DepGraphQueue.drainReleased() received %d conflict sets from dependency manager", len(sets))
+			q.markReady(flattenLevels(sets))
 		}
 	}
+}
+
+// flattenLevels joins each conflict set's levels, in order, into one forest.
+func flattenLevels(sets []dependencygraph.ExecutionLevels) []dependencygraph.TxNodeBatch {
+	forests := make([]dependencygraph.TxNodeBatch, 0, len(sets))
+	for _, levels := range sets {
+		var forest dependencygraph.TxNodeBatch
+		for _, level := range levels {
+			forest = append(forest, level...)
+		}
+		forests = append(forests, forest)
+	}
+	return forests
 }
 
 // markReady starts each released forest. Its members conflict, so they run one at
