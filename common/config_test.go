@@ -57,19 +57,69 @@ func TestIdentityConfigValidate(t *testing.T) {
 	_ = os.WriteFile(file, nil, 0o644)
 
 	tests := []struct {
-		name    string
-		cfg     IdentityConfig
-		wantErr string
+		name     string
+		protocol string
+		cfg      IdentityConfig
+		wantErr  string
 	}{
-		{"valid", IdentityConfig{MspID: "Org1MSP", MSPDir: dir}, ""},
-		{"no msp-id", IdentityConfig{MspID: "", MSPDir: dir}, "msp-id"},
-		{"no msp-dir", IdentityConfig{MspID: "Org1MSP", MSPDir: ""}, "msp-dir"},
-		{"msp-dir not exist", IdentityConfig{MspID: "Org1MSP", MSPDir: "/no/such/dir"}, "msp-dir"},
-		{"msp-dir is file", IdentityConfig{MspID: "Org1MSP", MSPDir: file}, "not a directory"},
+		{"valid", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: dir}, ""},
+		{"valid full serialization", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: dir, Serialization: "full"}, ""},
+		{"no msp-id", ProtocolFabricX, IdentityConfig{MspID: "", MSPDir: dir}, "msp-id"},
+		{"no msp-dir", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: ""}, "msp-dir"},
+		{"msp-dir not exist", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: "/no/such/dir"}, "msp-dir"},
+		{"msp-dir is file", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: file}, "not a directory"},
+		{"bad serialization", ProtocolFabricX, IdentityConfig{MspID: "Org1MSP", MSPDir: dir, Serialization: "der"}, "serialization"},
+		// Classic fabric: the default is accepted, an explicit hash is not.
+		{"fabric default", ProtocolFabric, IdentityConfig{MspID: "Org1MSP", MSPDir: dir}, ""},
+		{"fabric full", ProtocolFabric, IdentityConfig{MspID: "Org1MSP", MSPDir: dir, Serialization: "full"}, ""},
+		{"fabric rejects hash", ProtocolFabric, IdentityConfig{MspID: "Org1MSP", MSPDir: dir, Serialization: "hash"}, `serialization "hash" requires network.protocol "fabric-x"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			checkErr(t, tt.cfg.Validate(), tt.wantErr)
+			checkErr(t, tt.cfg.Validate(tt.protocol), tt.wantErr)
+		})
+	}
+}
+
+func TestIdentityConfigIsSet(t *testing.T) {
+	if (IdentityConfig{}).IsSet() {
+		t.Fatal("empty identity should not be set")
+	}
+	if !(IdentityConfig{MspID: "Org1MSP"}).IsSet() {
+		t.Fatal("msp-id alone should count as set")
+	}
+}
+
+// TestIdentityConfigSerializationMode pins the protocol-dependent default: a
+// hashed creator is unresolvable on classic Fabric (no known_certs), so an
+// unset serialization must mean "full" there and "hash" only on Fabric-X.
+func TestIdentityConfigSerializationMode(t *testing.T) {
+	tests := []struct {
+		name     string
+		protocol string
+		cfg      IdentityConfig
+		want     string
+		wantErr  string
+	}{
+		{"fabric-x defaults to hash", ProtocolFabricX, IdentityConfig{}, IdentitySerializationHash, ""},
+		{"unset protocol defaults to hash", "", IdentityConfig{}, IdentitySerializationHash, ""},
+		{"fabric defaults to full", ProtocolFabric, IdentityConfig{}, IdentitySerializationFull, ""},
+		{"explicit full is case-insensitive", ProtocolFabricX, IdentityConfig{Serialization: "FULL"}, IdentitySerializationFull, ""},
+		{"explicit hash on fabric-x", ProtocolFabricX, IdentityConfig{Serialization: " Hash "}, IdentitySerializationHash, ""},
+		{"explicit full on fabric", ProtocolFabric, IdentityConfig{Serialization: "full"}, IdentitySerializationFull, ""},
+		{"explicit hash on fabric rejected", ProtocolFabric, IdentityConfig{Serialization: "hash"}, "", `requires network.protocol "fabric-x"`},
+		{"invalid mode", ProtocolFabricX, IdentityConfig{Serialization: "der"}, "", "is invalid"},
+		// An invalid protocol is reported by NormalizeProtocol at the top
+		// level, so it must not produce a second error here.
+		{"invalid protocol falls back to fabric-x default", "bogus", IdentityConfig{}, IdentitySerializationHash, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.cfg.SerializationMode(tt.protocol)
+			checkErr(t, err, tt.wantErr)
+			if tt.wantErr == "" && got != tt.want {
+				t.Errorf("SerializationMode(%q) = %q, want %q", tt.protocol, got, tt.want)
+			}
 		})
 	}
 }

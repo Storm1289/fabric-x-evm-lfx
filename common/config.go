@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/hyperledger/fabric-x-sdk/network"
 )
@@ -103,15 +104,63 @@ func (n Network) NsVersionUint64() (uint64, error) {
 	return uint64(f), nil
 }
 
+// Identity serialization modes: how the signing certificate is placed in the
+// creator of a signed envelope.
+const (
+	// IdentitySerializationHash puts the hex SHA-256 of the signing
+	// certificate's DER in the creator, which the channel MSP resolves through
+	// its known_certs. Fabric-X only, and the default there.
+	IdentitySerializationHash = "hash"
+	// IdentitySerializationFull embeds the PEM signing certificate in the
+	// creator. The only form classic Fabric understands, and its default.
+	IdentitySerializationFull = "full"
+)
+
 // IdentityConfig defines the component's MSP.
 type IdentityConfig struct {
 	// MspID indicates to which MSP this client belongs to.
 	MspID  string `mapstructure:"msp-id" yaml:"msp-id"`
 	MSPDir string `mapstructure:"msp-dir" yaml:"msp-dir"`
+	// Serialization chooses how the certificate is placed in the creator:
+	// "hash" is the hex SHA-256 of the cert DER, resolved through the MSP's
+	// known_certs, and "full" embeds the PEM certificate. Defaults to "hash"
+	// on Fabric-X and "full" on classic Fabric, which has no known_certs and
+	// rejects "hash". See SerializationMode.
+	Serialization string `mapstructure:"serialization" yaml:"serialization"`
 }
 
-// Validate checks that MspID is set and MSPDir exists as a directory.
-func (c IdentityConfig) Validate() error {
+// IsSet reports whether an MSP identity is configured.
+func (c IdentityConfig) IsSet() bool {
+	return c.MspID != "" || c.MSPDir != ""
+}
+
+// SerializationMode resolves the creator serialization mode, defaulting to "full"
+// on classic Fabric and "hash" on Fabric-X. Rejects "hash" on classic Fabric, as
+// its MSP cannot resolve certificate identifiers.
+func (c IdentityConfig) SerializationMode(protocol string) (string, error) {
+	normalized, _ := NormalizeProtocol(protocol)
+	switch strings.ToLower(strings.TrimSpace(c.Serialization)) {
+	case "":
+		if normalized == ProtocolFabric {
+			return IdentitySerializationFull, nil
+		}
+		return IdentitySerializationHash, nil
+	case IdentitySerializationHash:
+		if normalized == ProtocolFabric {
+			return "", fmt.Errorf("serialization %q requires network.protocol %q; %q has no known_certs and supports only %q",
+				IdentitySerializationHash, ProtocolFabricX, ProtocolFabric, IdentitySerializationFull)
+		}
+		return IdentitySerializationHash, nil
+	case IdentitySerializationFull:
+		return IdentitySerializationFull, nil
+	default:
+		return "", fmt.Errorf("serialization %q is invalid (want %q or %q)", c.Serialization, IdentitySerializationHash, IdentitySerializationFull)
+	}
+}
+
+// Validate checks that MspID is set, that MSPDir exists as a directory, and
+// that the serialization mode is valid for protocol.
+func (c IdentityConfig) Validate(protocol string) error {
 	var errs []error
 	if c.MspID == "" {
 		errs = append(errs, errors.New("msp-id is required"))
@@ -122,6 +171,9 @@ func (c IdentityConfig) Validate() error {
 		errs = append(errs, fmt.Errorf("msp-dir: %w", err))
 	} else if !info.IsDir() {
 		errs = append(errs, fmt.Errorf("msp-dir: %q is not a directory", c.MSPDir))
+	}
+	if _, err := c.SerializationMode(protocol); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

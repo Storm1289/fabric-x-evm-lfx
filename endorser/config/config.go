@@ -96,7 +96,7 @@ func (cfg Endorser) Validate(protocol string) error {
 	if cfg.Name == "" {
 		errs = append(errs, errors.New("name is required"))
 	}
-	if err := cfg.Identity.Validate(); err != nil {
+	if err := cfg.Identity.Validate(protocol); err != nil {
 		errs = append(errs, fmt.Errorf("identity: %w", err))
 	}
 	if cfg.Database.Database == "" {

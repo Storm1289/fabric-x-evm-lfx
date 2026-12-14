@@ -231,6 +231,25 @@ func TestFabricX(t *testing.T) {
 	t.Run("hybrid_restart_after_notification_loss", func(t *testing.T) {
 		testHybridRestartAfterNotificationLoss(t)
 	})
+
+	// Cover both creator serializations against the real fabric-x network.
+	// fabx.yaml defaults to hash (known_certs); full is the previous behaviour.
+	// When ML-DSA lands this becomes {hash, full} x {ECDSA, ML-DSA}.
+	t.Run("identity_serialization", func(t *testing.T) {
+		for _, mode := range []string{"hash", "full"} {
+			t.Run(mode, func(t *testing.T) {
+				overrides := map[string]any{
+					"Gateway.Identity.Serialization": mode,
+				}
+				th, err := newFileConfigHarness(t, TestLogger{T: t}, evmConfig(""), "", "fabx.yaml", overrides)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { th.Stop() })
+				testGreeter(t, th)
+			})
+		}
+	})
 }
 
 // testTwoOfTwoEndorsementGRPC runs org2's endorser as a separate, real

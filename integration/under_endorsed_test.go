@@ -24,7 +24,6 @@ import (
 	"github.com/hyperledger/fabric-x-evm/gateway/domain"
 	"github.com/hyperledger/fabric-x-evm/integration/contracts"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
-	"github.com/hyperledger/fabric-x-sdk/identity"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -63,7 +62,7 @@ func buildUnderEndorsedGatewayApp(t *testing.T) (*app.App, *params.ChainConfig) 
 		cfg.Endorser.Server = nil
 	}
 
-	gwSigner, err := identity.SignerFromMSP(cfg.Gateway.Identity.MSPDir, cfg.Gateway.Identity.MspID)
+	gwSigner, err := app.GatewaySignerFromConfig(cfg.Network.Protocol, cfg.Gateway.Identity)
 	if err != nil {
 		t.Fatalf("gateway signer: %v", err)
 	}

@@ -192,6 +192,29 @@ type DepGraphQueue struct {
 // DefaultVhosts is used when Gateway.Vhosts is unset.
 var DefaultVhosts = []string{"localhost"}
 
+// validateGatewayIdentity: classic Fabric always needs an MSP identity;
+// Fabric-X may omit it (anonymous envelopes / mTLS only). When identity is
+// set, msp fields and serialization must be valid.
+func validateGatewayIdentity(protocol string, protocolErr error, id common.IdentityConfig) error {
+	if protocolErr != nil {
+		// Protocol error is already reported; skip identity rules that depend on it.
+		return nil
+	}
+	if !id.IsSet() {
+		if id.Serialization != "" {
+			return errors.New("gateway.identity.serialization requires gateway.identity msp-id and msp-dir")
+		}
+		if protocol == common.ProtocolFabric {
+			return errors.New("gateway.identity is required for classic fabric")
+		}
+		return nil
+	}
+	if err := id.Validate(protocol); err != nil {
+		return fmt.Errorf("gateway.identity: %w", err)
+	}
+	return nil
+}
+
 // VHosts returns the configured RPC Host-header allowlist, or DefaultVhosts
 // when unset.
 func (g Gateway) VHosts() []string {
@@ -237,8 +260,8 @@ func (cfg Config) Validate() error {
 		} else if err := common.ValidateListenAddress(cfg.Gateway.Listen); err != nil {
 			errs = append(errs, err)
 		}
-		if err := cfg.Gateway.Identity.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("gateway.identity: %w", err))
+		if err := validateGatewayIdentity(protocol, protocolErr, cfg.Gateway.Identity); err != nil {
+			errs = append(errs, err)
 		}
 		if cfg.Gateway.Database.ConnString == "" {
 			errs = append(errs, errors.New("gateway.database.connection-string is required"))

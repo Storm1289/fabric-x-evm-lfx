@@ -25,7 +25,6 @@ import (
 	"github.com/hyperledger/fabric-x-evm/gateway/app"
 	"github.com/hyperledger/fabric-x-evm/gateway/config"
 	"github.com/hyperledger/fabric-x-sdk/endorsement"
-	"github.com/hyperledger/fabric-x-sdk/identity"
 )
 
 // serveEndorser serves an endorser over gRPC using the endpoint and mTLS
@@ -150,7 +149,7 @@ func buildSplitGatewayApp(t *testing.T, configFile, remoteAddr string) (*app.App
 	serve.PreAllocateListener(t, cfg.Endorser.Server)
 	localAddr := cfg.Endorser.Server.Endpoint.Address()
 
-	gwSigner, err := identity.SignerFromMSP(cfg.Gateway.Identity.MSPDir, cfg.Gateway.Identity.MspID)
+	gwSigner, err := app.GatewaySignerFromConfig(cfg.Network.Protocol, cfg.Gateway.Identity)
 	if err != nil {
 		t.Fatalf("gateway signer: %v", err)
 	}

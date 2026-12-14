@@ -230,15 +230,18 @@ func buildTestHarness(t *testing.T, logger sdk.Logger, cfg config.Config, evmCon
 		dbs[i], builders[i], ends[i] = e.KVS, e.Builder, e.Service
 	}
 
-	// Build gateway signer.
+	// Build gateway signer (honours hash/full serialization like production).
 	var gwSigner sdk.Signer
-	if cfg.Gateway.Identity.MSPDir != "" {
+	if cfg.Gateway.Identity.IsSet() {
 		var err error
-		gwSigner, err = identity.SignerFromMSP(cfg.Gateway.Identity.MSPDir, cfg.Gateway.Identity.MspID)
+		gwSigner, err = app.GatewaySignerFromConfig(cfg.Network.Protocol, cfg.Gateway.Identity)
 		if err != nil {
 			return nil, nil, err
 		}
-	} else {
+	} else if bypass || cfg.Network.Protocol == common.ProtocolFabric {
+		// Classic fabric (and the legacy bypass path) need a stub signer when
+		// no MSP identity is configured. Fabric-X may leave the signer nil
+		// for anonymous envelopes.
 		gwSigner = localSigner{}
 	}
 

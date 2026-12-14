@@ -76,13 +76,41 @@ func (a *App) EnsureGenesisBlock(ctx context.Context) error {
 }
 
 // New creates a new gateway application from the provided configuration.
-// It loads the gateway signer from the MSP directory configured in cfg. Test RPC is never enabled.
+// It loads the gateway signer from the MSP directory configured in cfg, or
+// uses a nil signer when gateway.identity is omitted (Fabric-X anonymous
+// envelopes). Test RPC is never enabled.
 func New(ctx context.Context, cfg config.Config) (*App, error) {
-	gwSigner, err := identity.SignerFromMSP(cfg.Gateway.Identity.MSPDir, cfg.Gateway.Identity.MspID)
+	gwSigner, err := GatewaySignerFromConfig(cfg.Network.Protocol, cfg.Gateway.Identity)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithSigner(ctx, cfg, gwSigner)
+}
+
+// GatewaySignerFromConfig returns an MSP signer, optionally shortened to a
+// certificate hash, or nil when identity is unset (no creator / no signature).
+// protocol selects the default serialization, so classic Fabric gets the full
+// certificate its MSP requires; see common.IdentityConfig.SerializationMode.
+// Integration harnesses call this so hash/full serialization matches production.
+func GatewaySignerFromConfig(protocol string, id common.IdentityConfig) (sdk.Signer, error) {
+	if !id.IsSet() {
+		return nil, nil
+	}
+	s, err := identity.SignerFromMSP(id.MSPDir, id.MspID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gateway signer: %w", err)
 	}
-	return NewWithSigner(ctx, cfg, gwSigner)
+	mode, err := id.SerializationMode(protocol)
+	if err != nil {
+		return nil, fmt.Errorf("gateway.identity: %w", err)
+	}
+	if mode == common.IdentitySerializationHash {
+		s, err = s.WithCertificateHash()
+		if err != nil {
+			return nil, fmt.Errorf("gateway identity hash serialization: %w", err)
+		}
+	}
+	return s, nil
 }
 
 // NewWithSigner builds the gateway application with the provided signer.
