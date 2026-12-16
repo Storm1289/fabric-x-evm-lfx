@@ -18,7 +18,6 @@ import (
 	sdk "github.com/hyperledger/fabric-x-sdk"
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/endorsement"
-	"github.com/hyperledger/fabric-x-sdk/identity"
 	"github.com/hyperledger/fabric-x-sdk/network"
 	"golang.org/x/sync/errgroup"
 	_ "modernc.org/sqlite"
@@ -87,28 +86,17 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	return NewWithSigner(ctx, cfg, gwSigner)
 }
 
-// GatewaySignerFromConfig returns an MSP signer, optionally shortened to a
-// certificate hash, or nil when identity is unset (no creator / no signature).
-// protocol selects the default serialization, so classic Fabric gets the full
-// certificate its MSP requires; see common.IdentityConfig.SerializationMode.
-// Integration harnesses call this so hash/full serialization matches production.
+// GatewaySignerFromConfig returns the gateway's MSP signer, serialized per
+// id.Serialization (see common.SignerFromConfig), or nil when identity is unset
+// (no creator / no signature). Integration harnesses call this so hash/full
+// serialization matches production.
 func GatewaySignerFromConfig(protocol string, id common.IdentityConfig) (sdk.Signer, error) {
 	if !id.IsSet() {
 		return nil, nil
 	}
-	s, err := identity.SignerFromMSP(id.MSPDir, id.MspID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create gateway signer: %w", err)
-	}
-	mode, err := id.SerializationMode(protocol)
+	s, err := common.SignerFromConfig(protocol, id)
 	if err != nil {
 		return nil, fmt.Errorf("gateway.identity: %w", err)
-	}
-	if mode == common.IdentitySerializationHash {
-		s, err = s.WithCertificateHash()
-		if err != nil {
-			return nil, fmt.Errorf("gateway identity hash serialization: %w", err)
-		}
 	}
 	return s, nil
 }
@@ -150,10 +138,10 @@ func newApp(ctx context.Context, cfg config.Config, gwSigner sdk.Signer) (*App, 
 	}
 
 	ecfg := *cfg.Endorser
-	eSigner, err := identity.SignerFromMSP(ecfg.Identity.MSPDir, ecfg.Identity.MspID)
+	eSigner, err := common.SignerFromConfig(cfg.Network.Protocol, ecfg.Identity)
 	if err != nil {
 		closeAll()
-		return nil, fmt.Errorf("failed to create signer: %w", err)
+		return nil, fmt.Errorf("endorser.identity: %w", err)
 	}
 
 	evmConfig := execution.EVMConfig{

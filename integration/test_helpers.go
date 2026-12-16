@@ -48,7 +48,6 @@ import (
 	bfab "github.com/hyperledger/fabric-x-sdk/blocks/fabric"
 	"github.com/hyperledger/fabric-x-sdk/endorsement"
 	"github.com/hyperledger/fabric-x-sdk/fabrictest"
-	"github.com/hyperledger/fabric-x-sdk/identity"
 	"github.com/hyperledger/fabric-x-sdk/local"
 	"github.com/hyperledger/fabric-x-sdk/network"
 	nfab "github.com/hyperledger/fabric-x-sdk/network/fabric"
@@ -677,24 +676,6 @@ func NewFabricXTestHarnessWithNotifications(t *testing.T, logger sdk.Logger, evm
 	return th, nil
 }
 
-// newIDOfCertSigner builds a signer from the MSP directory in cfg whose Serialize emits
-// only the ID (hash) of the signing cert instead of the full cert, shrinking every
-// endorsement. The SDK computes that identity once and Serialize returns a copy of it,
-// so there is no per-transaction hashing on this hot path.
-func newIDOfCertSigner(t *testing.T, cfg econf.Endorser) sdk.Signer {
-	t.Helper()
-
-	signer, err := identity.SignerFromMSP(cfg.Identity.MSPDir, cfg.Identity.MspID)
-	if err != nil {
-		t.Fatalf("SignerFromMSP: %v", err)
-	}
-	hashed, err := signer.WithCertificateHash()
-	if err != nil {
-		t.Fatalf("WithCertificateHash: %v", err)
-	}
-	return hashed
-}
-
 // NewEndorser creates a sync-less endorser with its dependencies, for use under the
 // harness's single gateway-level synchronizer topology (see buildTestHarnessWithExtraHandler).
 // Exported for use by custom endorser factories.
@@ -706,25 +687,9 @@ func NewEndorser(t *testing.T, cfg econf.Endorser, channel, namespace string, ev
 		signer = &localSigner{}
 	} else {
 		var err error
-		// Normalize first: NewEndorserCore treats an empty protocol as Fabric-X
-		// (common.NormalizeProtocol), so comparing the raw string would leave the
-		// endorser building Fabric-X endorsements with a full-cert signer.
-		normProtocol, nerr := common.NormalizeProtocol(protocol)
-		if nerr != nil {
-			t.Fatalf("NormalizeProtocol(%q): %v", protocol, nerr)
-		}
-
-		if normProtocol == common.ProtocolFabricX {
-			// Fabric-X serialises the endorser identity into every endorsement. Sending
-			// only the ID (hash) of the signing cert instead of the whole cert shrinks
-			// each endorsement. Ported from 8ca7627 ("Only serialise hash of endorser")
-			// on the noendorser branch.
-			signer = newIDOfCertSigner(t, cfg)
-		} else {
-			signer, err = identity.SignerFromMSP(cfg.Identity.MSPDir, cfg.Identity.MspID)
-			if err != nil {
-				t.Fatalf("SignerFromMSP: %v", err)
-			}
+		signer, err = common.SignerFromConfig(protocol, cfg.Identity)
+		if err != nil {
+			t.Fatalf("endorser signer: %v", err)
 		}
 	}
 

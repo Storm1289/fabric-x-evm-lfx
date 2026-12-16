@@ -11,7 +11,6 @@ import (
 	"fmt"
 
 	"github.com/hyperledger/fabric-lib-go/common/flogging"
-	"github.com/hyperledger/fabric-x-sdk/identity"
 	nfabx "github.com/hyperledger/fabric-x-sdk/network/fabricx"
 	"github.com/hyperledger/fabric-x-sdk/state/queryservice"
 	"golang.org/x/sync/errgroup"
@@ -46,9 +45,9 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 	}
 	ecfg := *cfg.Endorser
 
-	signer, err := identity.SignerFromMSP(ecfg.Identity.MSPDir, ecfg.Identity.MspID)
+	signer, err := common.SignerFromConfig(cfg.Network.Protocol, ecfg.Identity)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create endorser signer: %w", err)
+		return nil, fmt.Errorf("endorser.identity: %w", err)
 	}
 
 	evmConfig := execution.EVMConfig{

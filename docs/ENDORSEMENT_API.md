@@ -212,9 +212,25 @@ endorser:
   identity:
     msp-id: Org1MSP
     msp-dir: /crypto/peerOrganizations/org1.example.com/peers/endorser.org1.example.com/msp
+    serialization: hash   # or full; see below
   database:
     database: memory
 ```
+
+`identity.serialization` sets how the endorser's certificate goes into the
+`endorser_id` of every endorsement:
+
+| Value | Creator | Approx. size | Needs |
+| ----- | ------- | ------------ | ----- |
+| `hash` (default on Fabric-X) | hex SHA-256 of the certificate DER | ~80 B | the endorser certificate in the org MSP's `knowncerts/` when the channel config is generated |
+| `full` (only option on classic Fabric) | the PEM certificate | ~0.8 KB (ECDSA P-256), ~3.4 KB (ML-DSA-65) | nothing |
+
+The committer only resolves the identity for namespaces with an MSP rule
+policy such as `AND('Org1MSP.member')`; threshold rules ignore it. With
+`hash` and a certificate missing from `knowncerts/`, the endorser still starts
+and signs, but the committer marks every transaction invalid for failing the
+endorsement policy. Either add the certificate to `knowncerts/` or set
+`serialization: full`.
 
 The gRPC server itself is configured with an endpoint, mTLS, keep-alive,
 max-concurrent-streams and rate limiting. Its bootstrap (listen, TLS,

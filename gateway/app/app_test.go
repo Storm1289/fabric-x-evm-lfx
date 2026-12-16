@@ -225,7 +225,7 @@ func TestNewApp_LocalEndorserFailureClosesConns(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if !strings.Contains(err.Error(), "failed to create signer") {
+	if !strings.Contains(err.Error(), "endorser.identity: load signer") {
 		t.Errorf("error = %q, want it to come from signer creation", err.Error())
 	}
 }

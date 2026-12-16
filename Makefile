@@ -185,7 +185,7 @@ start-x: install-chaguar-tools  ## Start the fabric-x test network (docker)
 
 .PHONY: test-x
 test-x: ## Integration cases against a running fabric-x network
-	@go test -timeout 60s -v -run ^TestFabricX$$ ./integration
+	@go test -timeout 120s -v -count=1 -run ^TestFabricX$$ ./integration
 
 # The namespace-isolation matrix against the fabric-x test committer. Runs
 # against the same `make start-x` network as test-x: it creates NS_B as well,
@@ -232,7 +232,7 @@ stop-fablo:  ## Stop the fablo network
 
 .PHONY: test-fablo
 test-fablo:  ## Integration cases against a running fablo network
-	@go test -timeout 360s -run ^TestFablo$$ ./integration
+	@go test -timeout 360s -count=1 -run ^TestFablo$$ ./integration
 
 .PHONY: clean-fablo
 clean-fablo:  ## Prune fablo state

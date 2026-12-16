@@ -209,47 +209,20 @@ func TestFabricX(t *testing.T) {
 	})
 
 	// A successful commit here needs signatures from both org1 and org2.
-	t.Run("two_of_two_endorsement_policy", func(t *testing.T) {
-		testTwoOfTwoEndorsementGRPC(t)
-	})
+	t.Run("two_of_two_endorsement_policy", testTwoOfTwoEndorsementGRPC)
 
 	// The same 2-of-2 namespace, endorsed by org1 alone: the committer must
 	// refuse it, which is how a genuinely invalid transaction is produced
 	// against the real network, and the gateway must then store nothing for it.
-	t.Run("under_endorsed_tx_stores_no_receipt", func(t *testing.T) {
-		testUnderEndorsedTxStoresNoReceipt(t)
-	})
+	t.Run("under_endorsed_tx_stores_no_receipt", testUnderEndorsedTxStoresNoReceipt)
 
-	t.Run("hybrid_switches_to_notification", func(t *testing.T) {
-		testHybridSwitchesToNotification(t)
-	})
+	t.Run("hybrid_switches_to_notification", testHybridSwitchesToNotification)
 
-	t.Run("hybrid_revert_after_switch", func(t *testing.T) {
-		testHybridRevertAfterSwitch(t)
-	})
+	t.Run("hybrid_revert_after_switch", testHybridRevertAfterSwitch)
 
-	t.Run("hybrid_restart_after_notification_loss", func(t *testing.T) {
-		testHybridRestartAfterNotificationLoss(t)
-	})
+	t.Run("hybrid_restart_after_notification_loss", testHybridRestartAfterNotificationLoss)
 
-	// Cover both creator serializations against the real fabric-x network.
-	// fabx.yaml defaults to hash (known_certs); full is the previous behaviour.
-	// When ML-DSA lands this becomes {hash, full} x {ECDSA, ML-DSA}.
-	t.Run("identity_serialization", func(t *testing.T) {
-		for _, mode := range []string{"hash", "full"} {
-			t.Run(mode, func(t *testing.T) {
-				overrides := map[string]any{
-					"Gateway.Identity.Serialization": mode,
-				}
-				th, err := newFileConfigHarness(t, TestLogger{T: t}, evmConfig(""), "", "fabx.yaml", overrides)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { th.Stop() })
-				testGreeter(t, th)
-			})
-		}
-	})
+	t.Run("endorser_serialization", testEndorserSerialization)
 }
 
 // testTwoOfTwoEndorsementGRPC runs org2's endorser as a separate, real

@@ -40,10 +40,7 @@ gateway:
 
   # Optional on Fabric-X: omit identity for anonymous envelopes (mTLS only).
   # When identity is set, serialization defaults to hash (known_certs) on
-  # Fabric-X and to full on classic Fabric, which has no known_certs. The test
-  # network ships User1 in org MSP knowncerts, so hash is the default path
-  # exercised here, and it is spelled out to document the choice. Integration
-  # also covers full explicitly.
+  # Fabric-X and to full on classic Fabric, which has no known_certs.
   identity:
     msp-id: Org1MSP
     msp-dir: ../testdata/crypto/peerOrganizations/org1.example.com/users/User1@org1.example.com/msp
@@ -68,6 +65,7 @@ endorser:
   identity:
     msp-id: Org1MSP
     msp-dir: ../testdata/crypto/peerOrganizations/org1.example.com/peers/endorser.org1.example.com/msp
+    serialization: hash # default on Fabric-X, needs endorser certificate in the org MSP's knowncerts
   database:
     database: memory
     # connection-string: "file:endorser-org1.db?mode=memory&cache=shared"

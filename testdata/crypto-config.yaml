@@ -239,6 +239,8 @@ PeerOrgs:
           - localhost
           - 127.0.0.1
           - ::1
+      - Hostname: endorser-mldsa
+        PublicKeyAlgorithm: mldsa65
       - Hostname: fxconfig
         SANS:
           - host.docker.internal
