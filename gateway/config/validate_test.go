@@ -114,6 +114,13 @@ func TestConfigValidate(t *testing.T) {
 			c.Network.Protocol = "fabric"
 			c.Gateway.Identity.Serialization = "full"
 		}, ""},
+		{"monitoring endpoint without tls is fine", func(c *config.Config) {
+			c.Monitoring.Endpoint = "127.0.0.1:2112"
+		}, ""},
+		{"monitoring tls missing cert path", func(c *config.Config) {
+			c.Monitoring.Endpoint = "127.0.0.1:2112"
+			c.Monitoring.TLS.CertPath = "/no/such/cert.pem"
+		}, "monitoring.tls"},
 		{"missing db conn-string", func(c *config.Config) { c.Gateway.Database.ConnString = "" }, "gateway.database.connection-string"},
 		{"nil committer endpoint", func(c *config.Config) { c.Committer.Endpoint = nil }, "endpoint"},
 		{"missing committer cert", func(c *config.Config) { c.Committer.TLS.CertPath = "/no/cert" }, "tls.cert-path"},

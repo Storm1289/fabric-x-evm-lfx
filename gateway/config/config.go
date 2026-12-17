@@ -48,14 +48,15 @@ type Config struct {
 
 	// Monitoring configures the Prometheus scrape endpoint. Same shape as the
 	// committer sidecar (testdata/config/committer-sidecar.yaml). Empty
-	// Endpoint means the server is not started. TLS can be added later.
+	// Endpoint means the server is not started.
 	Monitoring Monitoring `mapstructure:"monitoring" yaml:"monitoring"`
 }
 
 // Monitoring is the Prometheus scrape listener. Matches the committer's
-// monitoring: endpoint block so operators see one config style.
+// monitoring: endpoint / tls block so operators see one config style.
 type Monitoring struct {
-	Endpoint string `mapstructure:"endpoint" yaml:"endpoint"`
+	Endpoint string           `mapstructure:"endpoint" yaml:"endpoint"`
+	TLS      common.TLSConfig `mapstructure:"tls"      yaml:"tls"`
 }
 
 // Synchronizer configures the process-wide synchronizer.
@@ -290,6 +291,15 @@ func (cfg Config) Validate() error {
 				errs = append(errs, errors.New("gateway.filters.max-subscriptions-global must be >= 0"))
 			}
 		}
+	}
+
+	if cfg.Monitoring.Endpoint != "" {
+		if err := common.ValidateListenAddress(cfg.Monitoring.Endpoint); err != nil {
+			errs = append(errs, fmt.Errorf("monitoring.endpoint: %w", err))
+		}
+	}
+	if err := cfg.Monitoring.TLS.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("monitoring.tls: %w", err))
 	}
 
 	if cfg.Endorser != nil {

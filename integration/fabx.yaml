@@ -23,8 +23,14 @@ committer:
       - ../testdata/crypto/peerOrganizations/org1.example.com/tlsca/tlsca.org1.example.com-cert.pem
 
 # Prometheus scrape endpoint (same shape as the committer). Empty / omitted = off.
+# Optional tls uses the usual mode / cert-path / key-path / ca-cert-paths block
+# (mode tls or mtls). Omit tls for plain http.
 # monitoring:
 #   endpoint: :2112
+#   tls:
+#     mode: tls
+#     cert-path: ../testdata/crypto/peerOrganizations/org1.example.com/peers/endorser.org1.example.com/tls/server.crt
+#     key-path: ../testdata/crypto/peerOrganizations/org1.example.com/peers/endorser.org1.example.com/tls/server.key
 
 gateway:
   listen: "0.0.0.0:8545"
