@@ -27,42 +27,39 @@ func logsFromBlock(b blocks.Block) []*types.Log {
 	logIndex := uint(0)
 
 	for _, tx := range b.Transactions {
-		ethTxBytes, ok := fc.EVMTx(tx)
-		if !ok || !tx.Valid() || len(tx.Event) == 0 {
+		ethTxs, ok, err := fc.EthTxs(tx)
+		if !ok || err != nil {
 			continue
 		}
-		if succeeded, _ := fc.ExecutionOutcome(tx); !succeeded {
-			continue
-		}
-		raw, err := fc.UnmarshalLogs(tx.Event)
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-
-		ethTx := new(types.Transaction)
-		if err := ethTx.UnmarshalBinary(ethTxBytes); err != nil {
-			continue
-		}
-		txHash := ethTx.Hash()
 		txIndex := uint(tx.Number)
-
-		for _, l := range raw {
-			topics := make([]common.Hash, len(l.Topics))
-			for i, t := range l.Topics {
-				topics[i] = common.BytesToHash(t)
+		for _, e := range ethTxs {
+			if len(e.Logs) == 0 {
+				continue
 			}
-			out = append(out, &types.Log{
-				Address:        common.BytesToAddress(l.Address),
-				Topics:         topics,
-				Data:           l.Data,
-				BlockNumber:    b.Number,
-				TxHash:         txHash,
-				TxIndex:        txIndex,
-				BlockHash:      blockHash,
-				Index:          logIndex,
-				BlockTimestamp: uint64(b.Timestamp),
-			})
-			logIndex++
+			ethTx := new(types.Transaction)
+			if err := ethTx.UnmarshalBinary(e.Raw); err != nil {
+				continue
+			}
+			txHash := ethTx.Hash()
+
+			for _, l := range e.Logs {
+				topics := make([]common.Hash, len(l.Topics))
+				for i, t := range l.Topics {
+					topics[i] = common.BytesToHash(t)
+				}
+				out = append(out, &types.Log{
+					Address:        common.BytesToAddress(l.Address),
+					Topics:         topics,
+					Data:           l.Data,
+					BlockNumber:    b.Number,
+					TxHash:         txHash,
+					TxIndex:        txIndex,
+					BlockHash:      blockHash,
+					Index:          logIndex,
+					BlockTimestamp: uint64(b.Timestamp),
+				})
+				logIndex++
+			}
 		}
 	}
 	return out

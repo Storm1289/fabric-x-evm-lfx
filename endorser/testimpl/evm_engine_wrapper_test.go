@@ -13,7 +13,6 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	fxcommon "github.com/hyperledger/fabric-x-evm/common"
 	"github.com/hyperledger/fabric-x-evm/endorser/storage"
 	"github.com/hyperledger/fabric-x-sdk/state"
 )
@@ -48,10 +47,7 @@ func TestEVMEngineWrapper_ExecuteBlockTime(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
 			}
-			md, err := fxcommon.UnmarshalExecutionMetadata(res.Payload)
-			if err != nil {
-				t.Fatalf("payload: %v", err)
-			}
+			md := oneMetadata(t, res.Payload)
 			if md.GetTimestamp() != tc.want {
 				t.Errorf("timestamp = %d, want %d", md.GetTimestamp(), tc.want)
 			}

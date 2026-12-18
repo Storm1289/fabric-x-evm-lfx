@@ -94,15 +94,18 @@ func (d *AllTxBatchDispatcher) HandleBatch(ctx context.Context, batch notificati
 	// ObserveTxComplete is deferred to STEP 17 so tx_post_order covers the full
 	// handler-dispatch leg, not just the time up to the first handler.
 	for _, event := range batch.Events {
-		ethTxBytes, ok := common.EVMTx(event.Transaction)
+		ethTxs, ok := common.EVMTxs(event.Transaction)
 		if !ok {
 			notifLogger.Debugf("Skipping tx %s: not an EVM transaction", event.ID)
 			continue
 		}
 
-		// Recover the Ethereum tx hash from the raw RLP bytes returned by common.EVMTx.
-		ethTx := new(ethtypes.Transaction)
-		if err := ethTx.UnmarshalBinary(ethTxBytes); err == nil {
+		// Recover each Ethereum tx hash from the raw RLP bytes in the tx args.
+		for _, ethTxBytes := range ethTxs {
+			ethTx := new(ethtypes.Transaction)
+			if err := ethTx.UnmarshalBinary(ethTxBytes); err != nil {
+				continue
+			}
 			hash := ethTx.Hash()
 			// Stamp STEP 15 and record tx_ordering latency (STEP 14→15).
 			metrics.Default().RecordTxNotified(hash)

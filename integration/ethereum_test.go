@@ -277,11 +277,11 @@ func endorsementResult(env sdk.Endorsement) (blocks.ReadWriteSet, []*types.Log, 
 			return blocks.ReadWriteSet{}, nil, fmt.Errorf("unmarshal chaincode event: %w", err)
 		}
 		if len(event.Payload) > 0 {
-			raw, err := fc.UnmarshalLogs(event.Payload)
-			if err != nil {
-				return blocks.ReadWriteSet{}, nil, fmt.Errorf("unmarshal logs: %w", err)
+			batch, err := fc.UnmarshalBatchLogs(event.Payload)
+			if err != nil || len(batch) != 1 {
+				return blocks.ReadWriteSet{}, nil, fmt.Errorf("unmarshal logs: %d entries, want a batch of one: %v", len(batch), err)
 			}
-			for _, l := range raw {
+			for _, l := range batch[0] {
 				topics := make([]common.Hash, len(l.Topics))
 				for i, topic := range l.Topics {
 					topics[i] = common.BytesToHash(topic)

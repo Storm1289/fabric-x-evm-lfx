@@ -14,73 +14,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// EVMTx returns the Ethereum transaction bytes of tx, or false if tx is not an
-// EVM transaction.
-func EVMTx(tx blocks.Transaction) ([]byte, bool) {
-	if tx.EventName != ProposalTypeEVMTx || len(tx.InputArgs) != 1 {
-		return nil, false
-	}
-	return tx.InputArgs[0], true
-}
-
-// MarshalExecutionMetadata encodes the execution outcome for a transaction's
-// Payload. Encoding is deterministic so every endorser produces the same bytes.
-func MarshalExecutionMetadata(md *endorsementpb.ExecutionMetadata) ([]byte, error) {
-	return proto.MarshalOptions{Deterministic: true}.Marshal(md)
-}
-
-// UnmarshalExecutionMetadata decodes the execution outcome from a transaction's Payload.
-func UnmarshalExecutionMetadata(payload []byte) (*endorsementpb.ExecutionMetadata, error) {
-	md := &endorsementpb.ExecutionMetadata{}
-	if err := proto.Unmarshal(payload, md); err != nil {
-		return nil, err
-	}
-	return md, nil
-}
-
-// ExecutionOutcome reports whether a committed EVM transaction succeeded and the
-// gas it used. A transaction Fabric did not commit never ran on-chain, so it used
-// no gas; neither did one whose Payload does not decode.
-func ExecutionOutcome(tx blocks.Transaction) (succeeded bool, gasUsed uint64) {
-	if !tx.Valid() {
-		return false, 0
-	}
-	md, err := UnmarshalExecutionMetadata(tx.Payload)
-	if err != nil {
-		return false, 0
-	}
-	return md.GetStatus() == endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS, md.GetGasUsed()
-}
-
 // Log is an EVM log emitted by a transaction.
 type Log struct {
 	Address []byte
 	Topics  [][]byte
 	Data    []byte
-}
-
-// MarshalLogs encodes a transaction's logs for its Event. Encoding is
-// deterministic so every endorser produces the same bytes.
-func MarshalLogs(logs []Log) ([]byte, error) {
-	pb := &endorsementpb.Logs{Logs: make([]*endorsementpb.Log, len(logs))}
-	for i, l := range logs {
-		pb.Logs[i] = &endorsementpb.Log{Address: l.Address, Topics: l.Topics, Data: l.Data}
-	}
-	return proto.MarshalOptions{Deterministic: true}.Marshal(pb)
-}
-
-// UnmarshalLogs converts a transaction's event payload back to a list of logs.
-// Only a successful transaction carries logs.
-func UnmarshalLogs(event []byte) ([]Log, error) {
-	pb := &endorsementpb.Logs{}
-	if err := proto.Unmarshal(event, pb); err != nil {
-		return nil, err
-	}
-	logs := make([]Log, len(pb.GetLogs()))
-	for i, l := range pb.GetLogs() {
-		logs[i] = Log{Address: l.GetAddress(), Topics: l.GetTopics(), Data: l.GetData()}
-	}
-	return logs, nil
 }
 
 // EVMTxs returns the Ethereum transaction bytes of a batch tx, one per arg in
@@ -166,4 +104,57 @@ func DecodeBatch(tx blocks.Transaction) ([]BatchTx, error) {
 		out[i] = BatchTx{Raw: raws[i], Metadata: mds[i], Logs: logs[i]}
 	}
 	return out, nil
+}
+
+// EthTx is one Ethereum transaction of a committed EVM transaction.
+type EthTx struct {
+	Raw       []byte
+	Succeeded bool
+	GasUsed   uint64
+	// Logs are set only for a transaction that succeeded.
+	Logs []Log
+}
+
+// EthTxs returns the Ethereum transactions of a committed EVM tx in order, or
+// false if tx is not one. A tx Fabric did not commit, or whose Payload does not
+// decode, ran nothing on-chain: its entries carry no outcome, gas or logs. Logs
+// that do not decode for a tx that succeeded are an error.
+func EthTxs(tx blocks.Transaction) ([]EthTx, bool, error) {
+	raws, ok := EVMTxs(tx)
+	if !ok {
+		return nil, false, nil
+	}
+	out := make([]EthTx, len(raws))
+	for i, raw := range raws {
+		out[i] = EthTx{Raw: raw}
+	}
+	if !tx.Valid() {
+		return out, true, nil
+	}
+	mds, err := UnmarshalBatchExecutionMetadata(tx.Payload)
+	if err != nil || len(mds) != len(raws) {
+		return out, true, nil
+	}
+	succeeded := false
+	for i, md := range mds {
+		out[i].Succeeded = md.GetStatus() == endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS
+		out[i].GasUsed = md.GetGasUsed()
+		succeeded = succeeded || out[i].Succeeded
+	}
+	if !succeeded || len(tx.Event) == 0 {
+		return out, true, nil
+	}
+	logs, err := UnmarshalBatchLogs(tx.Event)
+	if err != nil {
+		return nil, true, fmt.Errorf("decode logs: %w", err)
+	}
+	if len(logs) != len(raws) {
+		return nil, true, fmt.Errorf("batch count mismatch: %d txs, %d logs", len(raws), len(logs))
+	}
+	for i := range out {
+		if out[i].Succeeded {
+			out[i].Logs = logs[i]
+		}
+	}
+	return out, true, nil
 }

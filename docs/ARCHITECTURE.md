@@ -117,7 +117,7 @@ The Endorser (located at `endorser/`) simulates EVM transaction execution and pr
 - Execute EVM transactions against versioned state snapshots
 - Track state reads/writes as Fabric read-write sets
 - Synchronize ledger state for accurate simulation
-- Mark each executed transaction with the `ProposalTypeEVMTx` event name and record its outcome (status, revert reason, gas used, timestamp) as an `ExecutionMetadata` protobuf in the transaction Payload
+- Mark each executed transaction with the `ProposalTypeEVMTx` event name and record its outcome (status, revert reason, gas used, timestamp) in the transaction Payload and its logs in the Event, in the batch format (`BatchExecutionMetadata`, `BatchLogs`), as a batch of one
 - Return signed proposal responses for endorsement
 
 ## Data Flow

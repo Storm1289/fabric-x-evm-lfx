@@ -127,16 +127,17 @@ func Endorse(ex *Executor, tx *types.Transaction, blockTime uint64) (endorsement
 }
 
 // NewResult builds the endorsement result of an executed EVM transaction: the
-// EVM marker as event name, the logs as event, and md in Payload.
+// EVM marker as event name, and the logs (if any) and md in the batch format, as
+// a batch of one.
 func NewResult(rws blocks.ReadWriteSet, logs []Log, md *endorsementpb.ExecutionMetadata, message string) (endorsement.ExecutionResult, error) {
 	var event []byte
 	if len(logs) > 0 {
 		var err error
-		if event, err = fxcommon.MarshalLogs(logs); err != nil {
+		if event, err = fxcommon.MarshalBatchLogs([][]Log{logs}); err != nil {
 			return endorsement.ExecutionResult{}, fmt.Errorf("marshal logs: %w", err)
 		}
 	}
-	payload, err := fxcommon.MarshalExecutionMetadata(md)
+	payload, err := fxcommon.MarshalBatchExecutionMetadata([]*endorsementpb.ExecutionMetadata{md})
 	if err != nil {
 		return endorsement.ExecutionResult{}, fmt.Errorf("marshal execution metadata: %w", err)
 	}

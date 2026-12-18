@@ -150,32 +150,37 @@ func (p *perfCompleter) Handle(ctx context.Context, b blocks.Block) error {
 	for _, tx := range b.Transactions {
 		// Same skip conditions as ConvertToDomain, so the transaction counts the queue
 		// sees are identical.
-		ethTxBytes, ok := fc.EVMTx(tx)
+		ethTxs, ok, err := fc.EthTxs(tx)
 		if !ok {
 			continue
 		}
-		var ethTx types.Transaction
-		if err := ethTx.UnmarshalBinary(ethTxBytes); err != nil {
-			// Surfaced rather than skipped (ConvertToDomain panics here): a tx that passed the
-			// EVM-proposal filter but will not decode is a bug, and swallowing it would
-			// instead stall the closed loop on a completion that never arrives.
-			return fmt.Errorf("block %d tx %d: invalid tx: %w", b.Number, tx.Number, err)
+		if err != nil {
+			return fmt.Errorf("block %d tx %d: %w", b.Number, tx.Number, err)
 		}
-		// Same status predicate as ConvertToDomain: q.invalid counts tx.Status == 0,
-		// so any drift here would move the reported invalid_rate.
-		status := uint8(0)
-		if succeeded, _ := fc.ExecutionOutcome(tx); succeeded {
-			status = 1
+		for _, e := range ethTxs {
+			var ethTx types.Transaction
+			if err := ethTx.UnmarshalBinary(e.Raw); err != nil {
+				// Surfaced rather than skipped (ConvertToDomain panics here): a tx that passed the
+				// EVM-proposal filter but will not decode is a bug, and swallowing it would
+				// instead stall the closed loop on a completion that never arrives.
+				return fmt.Errorf("block %d tx %d: invalid tx: %w", b.Number, tx.Number, err)
+			}
+			// Same status predicate as ConvertToDomain: q.invalid counts tx.Status == 0,
+			// so any drift here would move the reported invalid_rate.
+			status := uint8(0)
+			if e.Succeeded {
+				status = 1
+			}
+			block.Transactions = append(block.Transactions, domain.Transaction{
+				TxHash:         ethTx.Hash().Bytes(),
+				Status:         status,
+				FabricTxStatus: tx.Status,
+				// Same field ConvertToDomain carries: DepGraphQueue attributes an MVCC
+				// conflict to the attempt the block names, and an id-less conflict for a
+				// transaction it has submitted is a state it debug-panics on.
+				FabricTxID: tx.ID,
+			})
 		}
-		block.Transactions = append(block.Transactions, domain.Transaction{
-			TxHash:         ethTx.Hash().Bytes(),
-			Status:         status,
-			FabricTxStatus: tx.Status,
-			// Same field ConvertToDomain carries: DepGraphQueue attributes an MVCC
-			// conflict to the attempt the block names, and an id-less conflict for a
-			// transaction it has submitted is a state it debug-panics on.
-			FabricTxID: tx.ID,
-		})
 	}
 
 	if err := p.q.Handle(ctx, block); err != nil {

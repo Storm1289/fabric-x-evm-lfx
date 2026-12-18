@@ -43,7 +43,7 @@ func marshaledEthTx(t *testing.T, key *ecdsa.PrivateKey, to common.Address, valu
 
 func execPayload(t *testing.T, status endorsementpb.ExecutionStatus, gasUsed uint64) []byte {
 	t.Helper()
-	b, err := co.MarshalExecutionMetadata(&endorsementpb.ExecutionMetadata{Status: status, GasUsed: gasUsed})
+	b, err := co.MarshalBatchExecutionMetadata([]*endorsementpb.ExecutionMetadata{{Status: status, GasUsed: gasUsed}})
 	require.NoError(t, err)
 	return b
 }
@@ -161,7 +161,6 @@ func TestConvertToDomain_SkipsNonEVMTx(t *testing.T) {
 			{ID: "tx-no-args", Status: blocks.StatusCommitted, EventName: co.ProposalTypeEVMTx, InputArgs: nil},
 			{ID: "tx-no-marker", Status: blocks.StatusCommitted, InputArgs: [][]byte{ethb}},
 			{ID: "tx-other-event", Status: blocks.StatusCommitted, EventName: "event", InputArgs: [][]byte{ethb}},
-			{ID: "tx-old-layout", Status: blocks.StatusCommitted, EventName: co.ProposalTypeEVMTx, InputArgs: [][]byte{{0xfb}, ethb}},
 		},
 	}
 
@@ -169,6 +168,50 @@ func TestConvertToDomain_SkipsNonEVMTx(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Len(t, got.Transactions, 0)
+}
+
+// Each Ethereum tx of a batch becomes its own row, in order, sharing the Fabric-X tx id;
+// gas and log indexes run across the batch.
+func TestConvertToDomain_Batch(t *testing.T) {
+	to := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	var raws [][]byte
+	for range 2 {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		raws = append(raws, marshaledEthTx(t, key, to, big.NewInt(1)))
+	}
+	payload, err := co.MarshalBatchExecutionMetadata([]*endorsementpb.ExecutionMetadata{
+		{Status: endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS, GasUsed: 21000},
+		{Status: endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS, GasUsed: 30000},
+	})
+	require.NoError(t, err)
+	event, err := co.MarshalBatchLogs([][]co.Log{{{Address: to.Bytes()}}, {{Address: to.Bytes()}, {Address: to.Bytes()}}})
+	require.NoError(t, err)
+
+	got, err := ConvertToDomain(blocks.Block{Number: 1, Transactions: []blocks.Transaction{{
+		ID: "batch", Status: blocks.StatusCommitted, EventName: co.ProposalTypeEVMTx,
+		InputArgs: raws, Payload: payload, Event: event,
+	}}})
+	require.NoError(t, err)
+
+	require.Len(t, got.Transactions, 2)
+	for i, want := range []struct {
+		gas, cumulative uint64
+		logIndexes      []int64
+	}{{21000, 21000, []int64{0}}, {30000, 51000, []int64{1, 2}}} {
+		etx := got.Transactions[i]
+		assert.Equal(t, raws[i], etx.RawTx, "tx %d raw", i)
+		assert.Equal(t, "batch", etx.FabricTxID, "tx %d fabric id", i)
+		assert.Equal(t, uint8(1), etx.Status, "tx %d status", i)
+		assert.Equal(t, want.gas, etx.GasUsed, "tx %d gas", i)
+		assert.Equal(t, want.cumulative, etx.CumulativeGasUsed, "tx %d cumulative gas", i)
+		require.Len(t, etx.Logs, len(want.logIndexes), "tx %d logs", i)
+		for j, idx := range want.logIndexes {
+			assert.Equal(t, idx, etx.Logs[j].LogIndex, "tx %d log %d index", i, j)
+			assert.Equal(t, etx.TxHash, etx.Logs[j].TxHash, "tx %d log %d hash", i, j)
+		}
+	}
+	assert.Equal(t, uint64(51000), got.GasUsed, "block gas")
 }
 
 // Status and gas come from the Payload; cumulative gas adds up in block order.
@@ -351,16 +394,23 @@ func TestConvertTransaction_InvalidSignature(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid sender")
 }
 
-func TestConvertTransaction_InvalidLogsReturnsError(t *testing.T) {
+func TestConvertToDomain_InvalidLogsReturnsError(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	ethb := marshaledEthTx(t, key, common.HexToAddress("0x1234567890123456789012345678901234567890"), big.NewInt(100))
 
-	logIndex := int64(0)
-	_, err = convertTransaction(ethb, []byte("block-hash"), 42, 1, "fabric-tx-logs", 1, blocks.StatusCommitted, []byte("not-json-logs"), &logIndex)
+	b := blocks.Block{Number: 42, Transactions: []blocks.Transaction{{
+		ID:        "fabric-tx-logs",
+		Status:    blocks.StatusCommitted,
+		EventName: co.ProposalTypeEVMTx,
+		InputArgs: [][]byte{ethb},
+		Payload:   succeededPayload(t),
+		Event:     []byte("not-json-logs"),
+	}}}
+	_, err = ConvertToDomain(b)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "parse logs")
+	assert.Contains(t, err.Error(), "decode logs")
 }
 
 // TestConvertTransaction_FabricStatuses checks that the commit status is carried

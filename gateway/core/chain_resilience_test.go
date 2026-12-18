@@ -49,9 +49,9 @@ func resilienceNonceWrite(addr common.Address, nonce uint64) blocks.KVWrite {
 func resilienceEvents(t *testing.T, txID string, logs []fc.Log) []byte {
 	t.Helper()
 
-	// A successful transaction's event bytes are the encoded logs themselves; the
-	// SDK no longer wraps them in a ChaincodeEvent.
-	payload, err := fc.MarshalLogs(logs)
+	// A successful transaction's event bytes are its logs in the batch format, as a
+	// batch of one; the SDK no longer wraps them in a ChaincodeEvent.
+	payload, err := fc.MarshalBatchLogs([][]fc.Log{logs})
 	require.NoError(t, err)
 	return payload
 }

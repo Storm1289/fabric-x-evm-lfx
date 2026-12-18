@@ -72,10 +72,7 @@ func TestBalancePrimingExecutor_Outcomes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute returned an error for a committed outcome: %v", err)
 			}
-			md, err := fxcommon.UnmarshalExecutionMetadata(res.Payload)
-			if err != nil {
-				t.Fatalf("payload: %v", err)
-			}
+			md := oneMetadata(t, res.Payload)
 			if md.GetStatus() != tc.want {
 				t.Errorf("status = %v, want %v", md.GetStatus(), tc.want)
 			}
@@ -103,10 +100,7 @@ func TestBalancePrimingExecutor_RevertCarriesReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	md, err := fxcommon.UnmarshalExecutionMetadata(res.Payload)
-	if err != nil {
-		t.Fatalf("payload: %v", err)
-	}
+	md := oneMetadata(t, res.Payload)
 	reason := md.GetReason()
 	if len(reason) != 32 || reason[31] != 0x2a {
 		t.Errorf("reason = %x, want the 32-byte word ending in 2a", reason)
@@ -139,10 +133,7 @@ func TestBalancePrimingExecutor_NoncePrimingAcceptsAnyNonce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute with nonce priming: %v", err)
 	}
-	md, err := fxcommon.UnmarshalExecutionMetadata(res.Payload)
-	if err != nil {
-		t.Fatalf("payload: %v", err)
-	}
+	md := oneMetadata(t, res.Payload)
 	if md.GetStatus() != endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS {
 		t.Errorf("status = %v, want success", md.GetStatus())
 	}
@@ -164,4 +155,14 @@ func TestBalancePrimingExecutor_DropsCodeAndBalanceReads(t *testing.T) {
 			t.Errorf("read %q should have been filtered out", r.Key)
 		}
 	}
+}
+
+// oneMetadata decodes the outcome of a batch of one from Payload.
+func oneMetadata(t *testing.T, payload []byte) *endorsementpb.ExecutionMetadata {
+	t.Helper()
+	mds, err := fxcommon.UnmarshalBatchExecutionMetadata(payload)
+	if err != nil || len(mds) != 1 {
+		t.Fatalf("payload: %d entries, err %v; want a batch of one", len(mds), err)
+	}
+	return mds[0]
 }

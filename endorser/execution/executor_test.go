@@ -9,6 +9,7 @@ package execution
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -361,16 +362,29 @@ func TestEVMEngineExecute_NonRevertFailureIsCommittedNotRejected(t *testing.T) {
 	}
 }
 
+// oneTxLogs decodes the logs of a batch of one.
+func oneTxLogs(event []byte) ([]Log, error) {
+	logs, err := common.UnmarshalBatchLogs(event)
+	if err != nil {
+		return nil, err
+	}
+	if len(logs) != 1 {
+		return nil, fmt.Errorf("got %d entries, want a batch of one", len(logs))
+	}
+	return logs[0], nil
+}
+
 // mustExecutionMetadata checks the EVM marker and decodes the outcome from Payload.
 func mustExecutionMetadata(t *testing.T, res endorsement.ExecutionResult) *endorsementpb.ExecutionMetadata {
 	t.Helper()
 	if res.EventName != common.ProposalTypeEVMTx {
 		t.Errorf("EventName = %q, want %q", res.EventName, common.ProposalTypeEVMTx)
 	}
-	md, err := common.UnmarshalExecutionMetadata(res.Payload)
-	if err != nil {
-		t.Fatalf("decode payload: %v", err)
+	mds, err := common.UnmarshalBatchExecutionMetadata(res.Payload)
+	if err != nil || len(mds) != 1 {
+		t.Fatalf("decode payload: %d entries, err %v; want a batch of one", len(mds), err)
 	}
+	md := mds[0]
 	if md.GetTimestamp() != 1_700_000_000 {
 		t.Errorf("timestamp = %d, want 1700000000", md.GetTimestamp())
 	}
@@ -419,7 +433,7 @@ func TestEVMEngineExecute_SuccessCarriesLogsAndGas(t *testing.T) {
 	if res.Status != common.StatusOK {
 		t.Errorf("Status = %d, want %d", res.Status, common.StatusOK)
 	}
-	logs, err := common.UnmarshalLogs(res.Event)
+	logs, err := oneTxLogs(res.Event)
 	if err != nil || len(logs) != 1 {
 		t.Fatalf("logs = %v (err %v), want one", logs, err)
 	}
@@ -445,7 +459,7 @@ func TestNewResult_LogsRoundTripThroughEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := common.UnmarshalLogs(res.Event)
+	got, err := oneTxLogs(res.Event)
 	if err != nil {
 		t.Fatal(err)
 	}

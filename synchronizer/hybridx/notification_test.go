@@ -9,7 +9,13 @@ package hybridx
 import (
 	"context"
 	"errors"
+	"math/big"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/hyperledger/fabric-x-sdk/blocks"
 	"github.com/hyperledger/fabric-x-sdk/notification"
@@ -17,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hyperledger/fabric-x-evm/common"
+	"github.com/hyperledger/fabric-x-evm/gateway/metrics"
 )
 
 // stubHandler captures every block delivered to it and lets tests inject
@@ -124,7 +131,6 @@ func TestHandleBatch_SkipsEventWithoutEthTx(t *testing.T) {
 	}{
 		{"no metadata or undecodable metadata", nil},
 		{"empty args", [][]byte{}},
-		{"old two-arg layout", [][]byte{{0xfb}, {0xaa}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &stubHandler{}
@@ -284,4 +290,37 @@ func TestHandleBatch_HandlerErrorPanics(t *testing.T) {
 		},
 	})
 	t.Fatal("expected panic, HandleBatch returned normally")
+}
+
+// Every Ethereum tx of a batch is counted, not only the first.
+func TestHandleBatch_CountsEachEthTxOfABatch(t *testing.T) {
+	var raws [][]byte
+	for range 2 {
+		key, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		tx, err := types.SignNewTx(key, types.LatestSignerForChainID(big.NewInt(1337)), &types.LegacyTx{Gas: 21000, GasPrice: big.NewInt(1)})
+		require.NoError(t, err)
+		raw, err := tx.MarshalBinary()
+		require.NoError(t, err)
+		raws = append(raws, raw)
+	}
+	before := counterValue(t, metrics.Default().TxCommitted)
+
+	d := NewAllTxBatchDispatcher(&stubHandler{})
+	err := d.HandleBatch(context.Background(), notification.AllTxBatch{
+		BlockNumber: 1,
+		Hash:        []byte("hash-1"),
+		Events: []notification.CommittedTxEvent{{
+			ID: "batch", Status: blocks.StatusCommitted, EventName: common.ProposalTypeEVMTx, InputArgs: raws,
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, counterValue(t, metrics.Default().TxCommitted)-before)
+}
+
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	m := &dto.Metric{}
+	require.NoError(t, c.Write(m))
+	return m.GetCounter().GetValue()
 }

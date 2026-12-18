@@ -47,9 +47,9 @@ func mustEthTxBytes(t *testing.T) []byte {
 
 func mustLogEvents(t *testing.T, logs []fc.Log) []byte {
 	t.Helper()
-	// The SDK carries the endorsement's event through verbatim, so a
-	// successful transaction's event bytes are the encoded logs themselves.
-	payload, err := fc.MarshalLogs(logs)
+	// The SDK carries the endorsement's event through verbatim, so a successful
+	// transaction's event bytes are its logs in the batch format, as a batch of one.
+	payload, err := fc.MarshalBatchLogs([][]fc.Log{logs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ const succeeded = endorsementpb.ExecutionStatus_EXECUTION_STATUS_SUCCESS
 
 func mustPayload(t *testing.T, status endorsementpb.ExecutionStatus) []byte {
 	t.Helper()
-	b, err := fc.MarshalExecutionMetadata(&endorsementpb.ExecutionMetadata{Status: status})
+	b, err := fc.MarshalBatchExecutionMetadata([]*endorsementpb.ExecutionMetadata{{Status: status}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +171,49 @@ func TestLogsFromBlock_SetsBlockTimestamp(t *testing.T) {
 	}
 	if got[0].BlockTimestamp != 1700000123 {
 		t.Fatalf("BlockTimestamp=%d want 1700000123", got[0].BlockTimestamp)
+	}
+}
+
+// A batch yields the logs of each Ethereum tx that succeeded, under its own hash,
+// with log indexes running across the batch.
+func TestLogsFromBlock_Batch(t *testing.T) {
+	raws := [][]byte{mustEthTxBytes(t), mustEthTxBytes(t), mustEthTxBytes(t)}
+	payload, err := fc.MarshalBatchExecutionMetadata([]*endorsementpb.ExecutionMetadata{
+		{Status: succeeded},
+		{Status: endorsementpb.ExecutionStatus_EXECUTION_STATUS_REVERTED},
+		{Status: succeeded},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := fc.MarshalBatchLogs([][]fc.Log{{{Address: []byte{0x01}}}, {}, {{Address: []byte{0x03}}, {Address: []byte{0x04}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := blocks.Block{Number: 1, Hash: bytes32(1), Transactions: []blocks.Transaction{{
+		Number: 0, Status: blocks.StatusCommitted, EventName: fc.ProposalTypeEVMTx,
+		InputArgs: raws, Payload: payload, Event: event,
+	}}}
+
+	got := logsFromBlock(b)
+	if len(got) != 3 {
+		t.Fatalf("len=%d want 3", len(got))
+	}
+	hash := func(raw []byte) common.Hash {
+		tx := new(types.Transaction)
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			t.Fatal(err)
+		}
+		return tx.Hash()
+	}
+	want := []struct {
+		addr byte
+		tx   common.Hash
+	}{{0x01, hash(raws[0])}, {0x03, hash(raws[2])}, {0x04, hash(raws[2])}}
+	for i, w := range want {
+		if got[i].Address != common.BytesToAddress([]byte{w.addr}) || got[i].TxHash != w.tx || got[i].Index != uint(i) {
+			t.Errorf("log %d = addr %s tx %s index %d, want addr %x tx %s index %d", i, got[i].Address, got[i].TxHash, got[i].Index, w.addr, w.tx, i)
+		}
 	}
 }
 

@@ -223,15 +223,7 @@ type txWatcher struct {
 
 func (w *txWatcher) HandleBatch(_ context.Context, batch notification.AllTxBatch) error {
 	for _, event := range batch.Events {
-		raw, ok := common.EVMTx(event.Transaction)
-		if !ok {
-			continue // not an EVM transaction
-		}
-		tx := new(types.Transaction)
-		if err := tx.UnmarshalBinary(raw); err != nil {
-			continue
-		}
-		if tx.Hash() != w.want {
+		if !w.carries(event.Transaction) {
 			continue
 		}
 
@@ -247,6 +239,21 @@ func (w *txWatcher) HandleBatch(_ context.Context, batch notification.AllTxBatch
 		}
 	}
 	return nil
+}
+
+// carries reports whether tx holds the watched Ethereum transaction.
+func (w *txWatcher) carries(tx blocks.Transaction) bool {
+	raws, ok := common.EVMTxs(tx)
+	if !ok {
+		return false // not an EVM transaction
+	}
+	for _, raw := range raws {
+		ethTx := new(types.Transaction)
+		if err := ethTx.UnmarshalBinary(raw); err == nil && ethTx.Hash() == w.want {
+			return true
+		}
+	}
+	return false
 }
 
 // outcome reports the status the watched transaction was seen with, if at all.
